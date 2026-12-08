@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cook Swift</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        user-select: none;
+      }
+      html,
+      body {
+        height: 46px;
+        overflow: hidden;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+        color: #e2e8f0;
+      }
+      #bar {
+        display: flex;
+        align-items: stretch;
+        height: 46px;
+        gap: 6px;
+        padding: 6px 8px 0;
+        -webkit-app-region: drag;
+      }
+      #tabs {
+        display: flex;
+        flex: 1;
+        min-width: 0;
+        gap: 4px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+        -webkit-app-region: no-drag;
+      }
+      #tabs::-webkit-scrollbar {
+        display: none;
+      }
+      .tab {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        max-width: 220px;
+        min-width: 120px;
+        height: 34px;
+        padding: 0 10px 0 12px;
+        border-radius: 10px 10px 0 0;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid transparent;
+        border-bottom: none;
+        cursor: pointer;
+        transition: background 0.15s, border-color 0.15s;
+        flex-shrink: 0;
+      }
+      .tab:hover {
+        background: rgba(255, 255, 255, 0.1);
+      }
+      .tab.active {
+        background: #f8fafc;
+        color: #0f172a;
+        border-color: rgba(249, 115, 22, 0.35);
+        box-shadow: 0 -2px 0 #f97316 inset;
+      }
+      .tab-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #f97316;
+        flex-shrink: 0;
+        opacity: 0.85;
+      }
+      .tab.active .tab-dot {
+        background: #ea580c;
+      }
+      .tab-title {
+        flex: 1;
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tab-close {
+        width: 22px;
+        height: 22px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: inherit;
+        font-size: 14px;
+        line-height: 1;
+        cursor: pointer;
+        opacity: 0.55;
+        flex-shrink: 0;
+      }
+      .tab-close:hover {
+        opacity: 1;
+        background: rgba(0, 0, 0, 0.08);
+      }
+      .tab:not(.active) .tab-close:hover {
+        background: rgba(255, 255, 255, 0.12);
+      }
+      #actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding-bottom: 6px;
+        -webkit-app-region: no-drag;
+      }
+      .icon-btn {
+        width: 34px;
+        height: 34px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.06);
+        color: #f8fafc;
+        font-size: 18px;
+        font-weight: 500;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: background 0.15s, border-color 0.15s;
+      }
+      .icon-btn:hover {
+        background: rgba(249, 115, 22, 0.2);
+        border-color: rgba(249, 115, 22, 0.45);
+      }
+      #brand {
+        font-size: 11px;
+        font-weight: 800;
+        letter-spacing: 0.06em;
+        color: #f97316;
+        padding: 0 4px 8px;
+        align-self: center;
+        -webkit-app-region: drag;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="bar">
+      <span id="brand">FLAME9</span>
+      <div id="tabs" role="tablist" aria-label="Open pages"></div>
+      <div id="actions">
+        <button type="button" class="icon-btn" id="btn-new" title="New tab (Ctrl+T)">+</button>
+        <button type="button" class="icon-btn" id="btn-reload" title="Reload active tab">↻</button>
+      </div>
+    </div>
+    <script>
+      const tabsEl = document.getElementById("tabs");
+      const btnNew = document.getElementById("btn-new");
+      const btnReload = document.getElementById("btn-reload");
+
+      function renderTabs(state) {
+        const list = state?.tabs || [];
+        tabsEl.innerHTML = "";
+        for (const tab of list) {
+          const el = document.createElement("div");
+          el.className = "tab" + (tab.active ? " active" : "");
+          el.setAttribute("role", "tab");
+          el.setAttribute("aria-selected", tab.active ? "true" : "false");
+          el.dataset.id = tab.id;
+
+          const dot = document.createElement("span");
+          dot.className = "tab-dot";
+          dot.setAttribute("aria-hidden", "true");
+
+          const title = document.createElement("span");
+          title.className = "tab-title";
+          title.textContent = tab.title || "New tab";
+
+          const close = document.createElement("button");
+          close.type = "button";
+          close.className = "tab-close";
+          close.title = "Close tab";
+          close.textContent = "×";
+          close.addEventListener("click", (e) => {
+            e.stopPropagation();
+            window.tabChrome.close(tab.id);
+          });
+
+          el.appendChild(dot);
+          el.appendChild(title);
+          el.appendChild(close);
+          el.addEventListener("click", () => window.tabChrome.activate(tab.id));
+          tabsEl.appendChild(el);
+        }
+      }
+
+      if (window.tabChrome) {
+        window.tabChrome.onTabsUpdated(renderTabs);
+        btnNew.addEventListener("click", () => window.tabChrome.newTab());
+        btnReload.addEventListener("click", () => window.tabChrome.reloadActive());
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t") {
+          e.preventDefault();
+          window.tabChrome?.newTab();
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w") {
+          e.preventDefault();
+          const active = document.querySelector(".tab.active");
+          if (active?.dataset.id) window.tabChrome?.close(active.dataset.id);
+        }
+      });
+    </script>
+  </body>
+</html>
