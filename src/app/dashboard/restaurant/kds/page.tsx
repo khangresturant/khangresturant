@@ -35,7 +35,15 @@ import {
   KITCHEN_POLL_INTERVAL_MS,
   shouldPollKitchenLive,
   loadKitchenTicketForPrint,
+  startKitchenTicketCooking,
+  loadKitchenDisplayItemsByInvoice,
+  type KitchenTicketDisplayItem,
 } from "@/lib/restaurant-kitchen";
+import { playKitchenNewTicketAlert } from "@/lib/kitchen-alert-sound";
+import { usePanelAccess } from "@/hooks/usePanelAccess";
+import { assertPanelAccess } from "@/lib/auth/panelGuard";
+
+const KDS_PANEL = "restaurant_kds";
 
 type KdsTicket = {
   id: string;
@@ -64,6 +72,7 @@ type KdsTicket = {
 export default function KitchenDisplayPage() {
   const { shopId, shopName, shopPhone, shopAddress, shopEmail } = useShop();
   const supabase = createClient();
+  const { canWrite, canEdit, canDelete } = usePanelAccess();
 
   const [tickets, setTickets] = useState<KdsTicket[]>([]);
   const [loading, setLoading] = useState(true);
@@ -79,21 +88,10 @@ export default function KitchenDisplayPage() {
   const [stations, setStations] = useState<{ id: string; name: string; kitchen_hub: string | null }[]>([]);
   const [stationFilter, setStationFilter] = useState<string>("all");
   const [hubFilter, setHubFilter] = useState<string>("all");
-  const audioRef = useRef<HTMLAudioElement | null>(null);
   const knownIdsRef = useRef<Set<string>>(new Set());
 
   const playAlert = () => {
-    if (!soundEnabled) return;
-    try {
-      if (!audioRef.current) {
-        audioRef.current = new Audio(
-          "https://assets.mixkit.co/active_storage/sfx/2869/2869-84.wav"
-        );
-      }
-      audioRef.current.play().catch(() => {});
-    } catch {
-      /* autoplay blocked */
-    }
+    playKitchenNewTicketAlert(soundEnabled);
   };
 
   const fetchActiveTickets = async (announceNew = false) => {
@@ -197,8 +195,17 @@ export default function KitchenDisplayPage() {
         }
       }
 
+      const invoiceLineMap =
+        invoiceIds.length > 0
+          ? await loadKitchenDisplayItemsByInvoice(supabase, invoiceIds)
+          : new Map();
+
       const formatted: KdsTicket[] = (data || []).map((o: any) => {
         const meta = o.invoice_id ? invoiceMeta[o.invoice_id] : undefined;
+        const fromInvoice =
+          o.invoice_id && invoiceLineMap.get(o.invoice_id)?.length
+            ? invoiceLineMap.get(o.invoice_id)!
+            : null;
         return {
           id: o.id,
           created_at: o.created_at,
@@ -215,12 +222,19 @@ export default function KitchenDisplayPage() {
           customer_phone: meta?.customer_phone || null,
           customer_address: meta?.customer_address || null,
           special_instructions: meta?.special_instructions || null,
-          items: (o.kitchen_order_items || []).map((item: any) => ({
-            id: item.id,
-            quantity: Number(item.quantity),
-            remarks: item.remarks || null,
-            product_name: item.products?.name || "Item",
-          })),
+          items: fromInvoice
+            ? fromInvoice.map((item: KitchenTicketDisplayItem) => ({
+                id: item.id,
+                quantity: item.quantity,
+                remarks: item.remarks || null,
+                product_name: item.product_name,
+              }))
+            : (o.kitchen_order_items || []).map((item: any) => ({
+                id: item.id,
+                quantity: Number(item.quantity),
+                remarks: item.remarks || null,
+                product_name: item.products?.name || "Item",
+              })),
         };
       });
 
@@ -278,9 +292,11 @@ export default function KitchenDisplayPage() {
           }));
     const productCategoryById = new Map<string, string>();
     for (const line of lineMeta) {
-      if (line.product_id && line.category_id) {
-        productCategoryById.set(line.product_id, line.category_id);
-      }
+      const pid =
+        "product_id" in line && line.product_id ? line.product_id : undefined;
+      const cid =
+        "category_id" in line && line.category_id ? line.category_id : undefined;
+      if (pid && cid) productCategoryById.set(pid, cid);
     }
     await printRestaurantKOTDispatch(
       {
@@ -332,11 +348,6 @@ export default function KitchenDisplayPage() {
         },
         () => fetchActiveTickets(true)
       )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "kitchen_order_items" },
-        () => fetchActiveTickets(false)
-      )
       .subscribe();
 
     return () => {
@@ -346,12 +357,13 @@ export default function KitchenDisplayPage() {
   }, [shopId]);
 
   const startCooking = async (ticket: KdsTicket) => {
-    if (!ticket.invoice_id) {
-      toast.error("This ticket is not linked to an order.");
-      return;
-    }
+    if (!assertPanelAccess(canWrite(KDS_PANEL), KDS_PANEL, "write")) return;
     try {
-      await startOrderPreparation(supabase, ticket.invoice_id);
+      if (ticket.invoice_id) {
+        await startOrderPreparation(supabase, ticket.invoice_id);
+      } else {
+        await startKitchenTicketCooking(supabase, ticket.id);
+      }
       toast.success("Cooking started");
       fetchActiveTickets(false);
     } catch (err: any) {
@@ -360,6 +372,7 @@ export default function KitchenDisplayPage() {
   };
 
   const cancelPendingTicket = async (ticket: KdsTicket) => {
+    if (!assertPanelAccess(canDelete(KDS_PANEL), KDS_PANEL, "delete")) return;
     if (ticket.invoice_status !== "pending") {
       toast.error("Only pending (not started) orders can be cancelled from kitchen.");
       return;
@@ -381,6 +394,9 @@ export default function KitchenDisplayPage() {
     ticket: KdsTicket,
     newStatus: "ready" | "served"
   ) => {
+    const level = newStatus === "ready" ? "edit" : "delete";
+  const allowed = level === "edit" ? canEdit(KDS_PANEL) : canDelete(KDS_PANEL);
+    if (!assertPanelAccess(allowed, KDS_PANEL, level)) return;
     try {
       const { error } = await supabase
         .from("kitchen_orders")
@@ -556,12 +572,12 @@ export default function KitchenDisplayPage() {
                     {t.items.map((item) => (
                       <div key={item.id} className="flex justify-between items-start gap-3">
                         <div>
-                          <p className="font-extrabold text-sm text-slate-100 flex items-center gap-2">
-                            <div className="text-amber-500 font-mono text-base font-black">
+                          <div className="font-extrabold text-sm text-slate-100 flex items-center gap-2">
+                            <span className="text-amber-500 font-mono text-base font-black">
                               x{item.quantity}
-                            </div>
-                            {item.product_name}
-                          </p>
+                            </span>
+                            <span>{item.product_name}</span>
+                          </div>
                           {item.remarks ? (
                             <div className="text-[10px] text-amber-400 font-bold block bg-amber-950/20 border border-amber-900/40 px-2 py-0.5 rounded mt-1">
                               Note: {item.remarks}

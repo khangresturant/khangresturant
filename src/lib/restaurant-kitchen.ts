@@ -2,7 +2,14 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { isLocalSqliteEnabled } from "@/lib/config";
 import { isFlame9Brand } from "@/lib/deployment/flame9-brand";
 import { staffPhone } from "@/lib/restaurant-riders";
-import { fetchInvoiceKitchenKotLines } from "@/lib/restaurant-kot-line-build";
+import {
+  decodeKitchenLineRemarksFromStorage,
+  encodeKitchenLineRemarksForStorage,
+  fetchInvoiceKitchenKotLines,
+} from "@/lib/restaurant-kot-line-build";
+import type { RestaurantKOTLine } from "@/lib/restaurant-receipt-print";
+import type { RestaurantBillChangeLine } from "@/lib/restaurant-bill-edit";
+import { formatKitchenAmendmentNote } from "@/lib/restaurant-bill-edit";
 
 export type KitchenTicketLine = {
   product_id: string;
@@ -10,9 +17,16 @@ export type KitchenTicketLine = {
   remarks?: string | null;
 };
 
-/** Neon bridge / local Supabase has no realtime - poll KDS/KOT/POS screens live. */
+/** Local/mock Supabase has no realtime - poll KDS/KOT screens. */
 export function shouldPollKitchenLive(): boolean {
-  return true;
+  const onDesktop =
+    typeof window !== "undefined" && window.electronAPI?.isDesktop === true;
+  return (
+    isFlame9Brand() ||
+    isLocalSqliteEnabled() ||
+    process.env.NEXT_PUBLIC_USE_MOCK === "true" ||
+    onDesktop
+  );
 }
 
 export const KITCHEN_POLL_INTERVAL_MS = 4000;
@@ -29,7 +43,7 @@ export async function countKitchenTicketsForInvoice(
   return data?.length ?? 0;
 }
 
-/** Create a KOT + line items and mark invoice as preparing. */
+/** Low-level insert — prefer {@link dispatchFullBillKitchenTicket} for invoice orders (full bill only). */
 export async function dispatchKitchenTicket(
   supabase: SupabaseClient,
   params: {
@@ -102,6 +116,131 @@ export async function dispatchKitchenTicket(
     .eq("id", params.invoiceId);
 
   return { kotId: newKot.id };
+}
+
+export type KitchenTicketDisplayItem = {
+  id: string;
+  product_name: string;
+  quantity: number;
+  remarks?: string | null;
+};
+
+/** Invoice-backed ticket lines for KDS / KOT queue (sizes, deals, notes). */
+export function kitchenKotLinesToDisplayItems(
+  kotLines: Awaited<ReturnType<typeof fetchInvoiceKitchenKotLines>>
+): KitchenTicketDisplayItem[] {
+  return kotLines.map((l, index) => ({
+    id: `inv-line-${index}`,
+    product_name: l.name,
+    quantity: Number(l.quantity) || 0,
+    remarks: l.remarks ?? null,
+  }));
+}
+
+export async function loadInvoiceKitchenDisplayItems(
+  supabase: SupabaseClient,
+  invoiceId: string
+): Promise<KitchenTicketDisplayItem[]> {
+  const lines = await fetchInvoiceKitchenKotLines(supabase, invoiceId);
+  return kitchenKotLinesToDisplayItems(lines);
+}
+
+/** Batch-load display lines per invoice (KDS / KOT lists). */
+export async function loadKitchenDisplayItemsByInvoice(
+  supabase: SupabaseClient,
+  invoiceIds: string[]
+): Promise<Map<string, KitchenTicketDisplayItem[]>> {
+  const unique = [...new Set(invoiceIds.filter(Boolean))];
+  const map = new Map<string, KitchenTicketDisplayItem[]>();
+  await Promise.all(
+    unique.map(async (invoiceId) => {
+      map.set(invoiceId, await loadInvoiceKitchenDisplayItems(supabase, invoiceId));
+    })
+  );
+  return map;
+}
+
+/** Standard invoice KOT: entire current bill + optional edit / update note on first line. */
+export async function dispatchFullBillKitchenTicket(
+  supabase: SupabaseClient,
+  params: {
+    shopId: string;
+    invoiceId: string;
+    tableId: string | null;
+    waiterId: string | null;
+    stationId?: string | null;
+    kitchenHub?: string | null;
+    amendmentChanges?: RestaurantBillChangeLine[];
+    revisionNumber?: number;
+    editedBy?: string | null;
+    /** POS cart KOT lines if invoice_items load fails (e.g. deal meta / schema). */
+    fallbackKotLines?: (RestaurantKOTLine & {
+      product_id: string;
+      category_id?: string | null;
+    })[];
+    /** Legacy minimal fallback when only product/qty known. */
+    fallbackLines?: KitchenTicketLine[];
+  }
+): Promise<{ kotId: string }> {
+  let kotLines = await fetchInvoiceKitchenKotLines(supabase, params.invoiceId);
+  if (!kotLines.length && params.fallbackKotLines?.length) {
+    kotLines = params.fallbackKotLines;
+  } else if (!kotLines.length && params.fallbackLines?.length) {
+    kotLines = params.fallbackLines.map((line) => ({
+      product_id: line.product_id,
+      name: line.remarks?.split(" — ")[0] || "Item",
+      quantity: line.quantity,
+      remarks: line.remarks ?? null,
+      sizeLabel: null,
+      category_id: null,
+    }));
+  }
+  if (!kotLines.length) {
+    throw new Error("No items on bill to send to kitchen.");
+  }
+  const amendmentNote = params.amendmentChanges?.length
+    ? formatKitchenAmendmentNote(params.amendmentChanges, {
+        revisionNumber: params.revisionNumber,
+        editedBy: params.editedBy,
+      })
+    : "";
+
+  const lines: KitchenTicketLine[] = kotLines.map((l, index) => {
+    const baseRemark = encodeKitchenLineRemarksForStorage(l);
+    const remark =
+      index === 0 && amendmentNote
+        ? baseRemark
+          ? `${amendmentNote}\n${baseRemark}`
+          : amendmentNote
+        : baseRemark;
+    return {
+      product_id: l.product_id,
+      quantity: l.quantity,
+      remarks: remark,
+    };
+  });
+
+  return dispatchKitchenTicket(supabase, {
+    shopId: params.shopId,
+    invoiceId: params.invoiceId,
+    tableId: params.tableId,
+    waiterId: params.waiterId,
+    stationId: params.stationId,
+    kitchenHub: params.kitchenHub,
+    lines,
+  });
+}
+
+/** Start cooking on a ticket with no linked invoice (manual KOT queue). */
+export async function startKitchenTicketCooking(
+  supabase: SupabaseClient,
+  kitchenOrderId: string
+): Promise<void> {
+  const { error } = await supabase
+    .from("kitchen_orders")
+    .update({ status: "cooking" })
+    .eq("id", kitchenOrderId);
+  if (error) throw error;
 }
 
 /** Load a kitchen ticket for thermal reprint (KDS / order history). */
@@ -215,6 +354,7 @@ export async function loadKitchenTicketForPrint(
       name: string;
       quantity: number;
       remarks?: string | null;
+      description?: string | null;
       sizeLabel?: string | null;
       product_id?: string;
       category_id?: string | null;
@@ -225,11 +365,20 @@ export async function loadKitchenTicketForPrint(
     const fromBill = await fetchInvoiceKitchenKotLines(supabase, ko.invoice_id);
     if (fromBill.length > 0) {
       payload.items = fromBill.map(
-        ({ name, quantity, sizeLabel, remarks, product_id, category_id }) => ({
+        ({
           name,
           quantity,
           sizeLabel,
           remarks,
+          description,
+          product_id,
+          category_id,
+        }) => ({
+          name,
+          quantity,
+          sizeLabel,
+          remarks,
+          description,
           product_id,
           category_id,
         })
