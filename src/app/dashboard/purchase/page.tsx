@@ -14,6 +14,13 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { logAudit } from "@/utils/audit";
+import { notifyLeadersAfterSuccess } from "@/lib/notifications/client-emit";
+import {
+  buildPurchaseCreatedNotification,
+  buildPurchaseUpdatedNotification,
+  buildPurchaseVoidedNotification,
+  buildWarehousePurchaseReceivedNotification,
+} from "@/lib/notifications/builders";
 import { isMoneyRpcEnabled, receivePurchaseRpc, updatePurchaseRpc } from "@/lib/money/rpc";
 import { withOfflineRead, executeOrQueue } from "@/lib/sync/offlineData";
 import { filterAndRankProducts } from "@/utils/productSearch";
@@ -29,8 +36,35 @@ import { AutoPOGeneratorModal } from "./_components/AutoPOGeneratorModal";
 import { PurchaseCartMobile } from "./_components/PurchaseCartMobile";
 import { HeldPurchasesModal, HeldPurchase } from "./_components/HeldPurchasesModal";
 import EditPackingModal from "./_components/EditPackingModal";
+import {
+  formatBookStockLabel,
+  formatPurchaseLineQtyDisplay,
+  packingStockLabelFromBook,
+} from "@/lib/inventory/purchase-unit-conversion";
+import {
+  formatPurchaseFinalizeWacMessage,
+  landedUnitFromPurchaseCartLine,
+  previewPurchaseLineWac,
+} from "@/lib/inventory/purchase-wac-preview";
+import {
+  defaultLinePurchasePrice,
+  mergeLinePurchasePrice,
+} from "@/lib/inventory/purchase-default-price";
+import { PurchaseUnitConversionHint } from "./_components/PurchaseUnitConversionHint";
 import { Pause, Play, ExternalLink, Clock } from "lucide-react";
 import type { DBProduct, Supplier, Category, CartItem, PurchaseOrder, PODetailItem } from "./_components/types";
+import { IngredientWarehouseWorkflowBanner } from "@/components/restaurant/IngredientWarehouseWorkflowBanner";
+import {
+  ensureRestaurantWarehouses,
+  findIngredientGodown,
+  findKitchenStore,
+  INGREDIENT_GODOWN_NAME,
+  KITCHEN_STORE_NAME,
+  parseWarehouseReceiveNameFromNotes,
+  RESTAURANT_INGREDIENT_GODOWN_ENABLED,
+  warehouseBinQty,
+  type StockRow,
+} from "@/lib/warehouse/ingredient-warehouse";
 
 const QuickAddProductModal = dynamic(
   () => import("../pos/components/QuickAddProductModal").then((m) => m.QuickAddProductModal),
@@ -38,7 +72,7 @@ const QuickAddProductModal = dynamic(
 );
 
 export default function PurchasePage() {
-  const { shopId, userId, shopName, industryType, hasTax, activeClosingBook, subscriptionTier, subscriptionExpiresAt } = useShop();
+  const { shopId, userId, userName, shopName, industryType, hasTax, activeClosingBook, subscriptionTier, subscriptionExpiresAt } = useShop();
   const supabase = createClient();
 
   // ── Tab ──
@@ -188,6 +222,33 @@ export default function PurchasePage() {
   const isElectronics = industryType === "electronics";
   /** Restaurant stock-in: raw ingredients only (not menu items for sale). */
   const isRestaurantPurchase = industryType === "restaurant";
+  const [ingredientGodownId, setIngredientGodownId] = useState("");
+  const [kitchenStoreId, setKitchenStoreId] = useState("");
+  const [purchaseReceiveTarget, setPurchaseReceiveTarget] = useState<
+    "godown" | "kitchen"
+  >("godown");
+  const [ingredientStockRows, setIngredientStockRows] = useState<StockRow[]>([]);
+
+  const purchaseDestinationWarehouseId = useMemo(() => {
+    if (!isRestaurantPurchase) return null;
+    if (!RESTAURANT_INGREDIENT_GODOWN_ENABLED) {
+      return kitchenStoreId || null;
+    }
+    return purchaseReceiveTarget === "kitchen"
+      ? kitchenStoreId || null
+      : ingredientGodownId || null;
+  }, [
+    isRestaurantPurchase,
+    purchaseReceiveTarget,
+    kitchenStoreId,
+    ingredientGodownId,
+  ]);
+
+  const purchaseDestinationLabel = useMemo(() => {
+    if (!RESTAURANT_INGREDIENT_GODOWN_ENABLED) return KITCHEN_STORE_NAME;
+    if (purchaseReceiveTarget === "kitchen") return KITCHEN_STORE_NAME;
+    return INGREDIENT_GODOWN_NAME;
+  }, [purchaseReceiveTarget]);
 
   const handleOpenAIModal = () => {
     if (!isPremium) {
@@ -198,6 +259,54 @@ export default function PurchasePage() {
     }
     setIsAIModalOpen(true);
   };
+
+  useEffect(() => {
+    if (!shopId || !isRestaurantPurchase) return;
+    let ch: ReturnType<typeof supabase.channel> | null = null;
+    (async () => {
+      try {
+        const wh = await ensureRestaurantWarehouses(supabase, shopId);
+        const godown = findIngredientGodown(wh);
+        const kitchen = findKitchenStore(wh);
+        if (godown) setIngredientGodownId(godown.id);
+        if (kitchen) setKitchenStoreId(kitchen.id);
+        const { data: stockData } = await supabase
+          .from("stock")
+          .select("id, product_id, warehouse_id, quantity_single")
+          .eq("shop_id", shopId);
+        setIngredientStockRows((stockData ?? []) as StockRow[]);
+      } catch {
+        /* optional — purchase still works without warehouse rows */
+      }
+    })();
+    ch = supabase
+      .channel(`purchase-ingredient-stock-${shopId}`)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "stock", filter: `shop_id=eq.${shopId}` },
+        async () => {
+          const { data: stockData } = await supabase
+            .from("stock")
+            .select("id, product_id, warehouse_id, quantity_single")
+            .eq("shop_id", shopId);
+          setIngredientStockRows((stockData ?? []) as StockRow[]);
+        }
+      )
+      .subscribe();
+    return () => {
+      if (ch) supabase.removeChannel(ch);
+    };
+  }, [shopId, isRestaurantPurchase, supabase]);
+
+  const bookStockAtReceiveTarget = useCallback(
+    (productId: string, fallbackBook = 0) => {
+      if (!isRestaurantPurchase || !purchaseDestinationWarehouseId) {
+        return fallbackBook;
+      }
+      return warehouseBinQty(productId, purchaseDestinationWarehouseId, ingredientStockRows);
+    },
+    [isRestaurantPurchase, purchaseDestinationWarehouseId, ingredientStockRows]
+  );
 
   // ── History ──
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
@@ -419,11 +528,31 @@ export default function PurchasePage() {
   // ── Modal Choices for Variations ──
   const modalChoices = useMemo<any[]>(() => {
     if (!activeProductForVariants) return [];
+    const book = bookStockAtReceiveTarget(
+      activeProductForVariants.id,
+      Number(activeProductForVariants.current_stock ?? 0)
+    );
+    const unit = activeProductForVariants.unit || "unit";
     return [
-      { id: "base", name: `Base Unit (${activeProductForVariants.unit || "unit"})`, purchasePrice: activeProductForVariants.purchase_price_single || 0, price: activeProductForVariants.sale_price_single || 0, stock: activeProductForVariants.current_stock, isBase: true },
-      ...getProductUnitOptions(activeProductForVariants)
+      {
+        id: "base",
+        name: `Base Unit (${unit})`,
+        purchasePrice: activeProductForVariants.purchase_price_single || 0,
+        price: activeProductForVariants.sale_price_single || 0,
+        stock: book,
+        stockLabel: isRestaurantPurchase
+          ? `${formatBookStockLabel(book, unit)} @ ${purchaseDestinationLabel}`
+          : formatBookStockLabel(book, unit),
+        isBase: true,
+      },
+      ...getProductUnitOptions(activeProductForVariants),
     ];
-  }, [activeProductForVariants]);
+  }, [
+    activeProductForVariants,
+    bookStockAtReceiveTarget,
+    isRestaurantPurchase,
+    purchaseDestinationLabel,
+  ]);
 
   useEffect(() => {
     setSelectedModalIndex(0);
@@ -431,26 +560,47 @@ export default function PurchasePage() {
 
   // ── Helper to retrieve packing options ──
   function getProductUnitOptions(product: DBProduct) {
-    const options: { 
-      id: string; 
-      name: string; 
-      price: number; 
+    const options: {
+      id: string;
+      name: string;
+      price: number;
       purchasePrice: number;
-      stock: number; 
+      stock: number;
+      stockLabel?: string;
     }[] = [];
+
+    const book = bookStockAtReceiveTarget(product.id, Number(product.current_stock ?? 0));
+    const bookUnit = product.unit || "unit";
 
     if (product.product_variants && product.product_variants.length > 0) {
       for (const v of product.product_variants) {
-        if (!options.some(o => o.name.toLowerCase() === v.packing_name.toLowerCase())) {
+        if (!options.some((o) => o.name.toLowerCase() === v.packing_name.toLowerCase())) {
           const isPacking = !!v.is_packing;
-          const stockVal = isPacking && v.pack_size ? Math.floor(product.current_stock / v.pack_size) : v.stock_quantity;
-          
+          const stockVal = isPacking && v.pack_size
+            ? Math.floor(book / v.pack_size)
+            : isRestaurantPurchase
+              ? book
+              : v.stock_quantity;
+
+          const stockLabel = packingStockLabelFromBook(
+            book,
+            bookUnit,
+            v.packing_name,
+            v.pack_size,
+            isPacking
+          );
+          const withDest =
+            isRestaurantPurchase && purchaseDestinationWarehouseId
+              ? `${stockLabel} @ ${purchaseDestinationLabel}`
+              : stockLabel;
+
           options.push({
             id: v.id,
             name: v.packing_name,
             price: v.sale_price,
             purchasePrice: v.purchase_price || 0,
-            stock: stockVal
+            stock: stockVal,
+            stockLabel: withDest,
           });
         }
       }
@@ -524,12 +674,7 @@ export default function PurchasePage() {
         e.preventDefault();
         const selectedProd = autocompleteResults[selectedSearchProductIndex];
         if (selectedProd) {
-          const options = getProductUnitOptions(selectedProd);
-          if (options.length > 0) {
-            setActiveProductForVariants(selectedProd);
-          } else {
-            addToCart(selectedProd);
-          }
+          addToCartFromSearch(selectedProd);
         }
         setSearchQuery("");
         setIsSearchDropdownOpen(false);
@@ -603,24 +748,13 @@ export default function PurchasePage() {
       
       const matchedProduct = products.find(p => p.code && p.code.toLowerCase() === query);
       if (matchedProduct) {
-        const options = getProductUnitOptions(matchedProduct);
-        if (options.length > 0) {
-          setActiveProductForVariants(matchedProduct);
-        } else {
-          addToCart(matchedProduct);
-        }
+        addToCartFromSearch(matchedProduct);
         setSearchQuery("");
         setIsSearchDropdownOpen(false);
         return;
       } else {
         if (autocompleteResults.length === 1) {
-          const prod = autocompleteResults[0];
-          const options = getProductUnitOptions(prod);
-          if (options.length > 0) {
-            setActiveProductForVariants(prod);
-          } else {
-            addToCart(prod);
-          }
+          addToCartFromSearch(autocompleteResults[0]);
           setSearchQuery("");
           setIsSearchDropdownOpen(false);
           return;
@@ -778,6 +912,13 @@ export default function PurchasePage() {
       setSuppliers(result.suppliers);
       setCategories(result.categories);
       setAccounts(result.accounts);
+      if (isRestaurantPurchase) {
+        const { data: stockData } = await supabase
+          .from("stock")
+          .select("id, product_id, warehouse_id, quantity_single")
+          .eq("shop_id", shopId);
+        setIngredientStockRows((stockData ?? []) as StockRow[]);
+      }
       if (result.accounts.length > 0) {
         const cashInHandAcc = result.accounts.find((a: any) => a.name.toLowerCase() === "cash in hand");
         setSelectedAccountId(prev => prev || (cashInHandAcc ? cashInHandAcc.id : result.accounts[0].id));
@@ -1028,6 +1169,25 @@ export default function PurchasePage() {
     setImeiPurchaseInputs([]);
   };
 
+  function focusPurchaseCartQty(lineIndex: number) {
+    setIsCartFocused(true);
+    setSelectedCartIdx(lineIndex);
+    requestAnimationFrame(() => {
+      const el = document.getElementById(
+        `purchase-qty-${lineIndex}`
+      ) as HTMLInputElement | null;
+      el?.focus();
+      el?.select?.();
+    });
+  }
+
+  /** Search / Enter: default packing, skip size modal, jump to qty. */
+  function addToCartFromSearch(product: DBProduct) {
+    addToCart(product, undefined, undefined, undefined, undefined, undefined, undefined, {
+      focusQtyAfter: true,
+    });
+  }
+
   function addToCart(
     product: DBProduct,
     variantId?: string,
@@ -1035,7 +1195,8 @@ export default function PurchasePage() {
     variantPrice?: number,
     variantSalePrice?: number,
     batchNumber?: string,
-    expiryDate?: string
+    expiryDate?: string,
+    options?: { focusQtyAfter?: boolean }
   ) {
     if (isRestaurantPurchase && product.is_ingredient !== true) {
       toast.error("Restaurant purchase: sirf ingredients (raw stock) add ho sakte hain.");
@@ -1046,13 +1207,27 @@ export default function PurchasePage() {
     let finalPurchasePrice = variantPrice;
     let finalSalePrice = variantSalePrice;
 
-    // By default for pharmacy/stock-in, if no specific variant clicked and product has packing variants, select the Pack variant!
+    // Default purchase unit: prefer packing variant (carton/KG bag) for stock-in & restaurant.
     if (!finalVariantId && product.product_variants && product.product_variants.length > 0) {
-      const firstVariant = product.product_variants[0];
-      finalVariantId = firstVariant.id;
-      finalVariantName = firstVariant.packing_name;
-      finalPurchasePrice = firstVariant.purchase_price;
-      finalSalePrice = firstVariant.sale_price;
+      const packingVariant =
+        product.product_variants.find(
+          (v) => v.is_packing && Number(v.pack_size) > 0
+        ) ?? product.product_variants[0];
+      finalVariantId = packingVariant.id;
+      finalVariantName = packingVariant.packing_name;
+      finalPurchasePrice = defaultLinePurchasePrice(product, packingVariant);
+      finalSalePrice = packingVariant.sale_price;
+    }
+    if (isRestaurantPurchase && product.product_variants?.length) {
+      const packOnly = product.product_variants.find(
+        (v) => v.is_packing && Number(v.pack_size) > 0
+      );
+      if (packOnly && finalVariantId !== packOnly.id) {
+        finalVariantId = packOnly.id;
+        finalVariantName = packOnly.packing_name;
+        finalPurchasePrice = defaultLinePurchasePrice(product, packOnly);
+        finalSalePrice = 0;
+      }
     }
 
     if (product.has_imei) {
@@ -1079,28 +1254,56 @@ export default function PurchasePage() {
       }
     }
 
-    const existIdx = cart.findIndex(c => c.productId === product.id && c.variantId === finalVariantId);
+    const existIdx = cart.findIndex(
+      (c) => c.productId === product.id && c.variantId === finalVariantId
+    );
     if (existIdx !== -1) {
-      setCart(prev => prev.map((c, i) => i === existIdx ? { ...c, quantity: c.quantity + 1 } : c));
+      setCart((prev) =>
+        prev.map((c, i) =>
+          i === existIdx ? { ...c, quantity: c.quantity + 1 } : c
+        )
+      );
+      if (options?.focusQtyAfter) {
+        queueMicrotask(() => focusPurchaseCartQty(existIdx));
+      }
     } else {
-      const itemBatch = batchNumber || (product as any).batchNumber || (industryType === "pharmacy" ? "BATCH-01" : undefined);
+      const itemBatch =
+        batchNumber ||
+        (product as any).batchNumber ||
+        (industryType === "pharmacy" ? "BATCH-01" : undefined);
       const itemExpiry = expiryDate || (product as any).expiryDate || undefined;
-      setCart(prev => [...prev, {
-        productId: product.id,
-        variantId: finalVariantId,
-        name: product.name,
-        packingName: finalVariantName,
-        purchasePrice: finalVariantId ? (finalPurchasePrice ?? product.purchase_price_single ?? 0) : (product.purchase_price_single || 0),
-        salePrice: isRestaurantPurchase
-          ? 0
-          : finalVariantId
-            ? (finalSalePrice ?? 0)
-            : (product.sale_price_single || 0),
-        quantity: 1,
-        stock: product.current_stock,
-        batchNumber: itemBatch,
-        expiryDate: itemExpiry,
-      }]);
+      setCart((prev) => {
+        const next = [
+          ...prev,
+          {
+            productId: product.id,
+            variantId: finalVariantId,
+            name: product.name,
+            packingName: finalVariantName,
+            purchasePrice: finalVariantId
+              ? (finalPurchasePrice ??
+                defaultLinePurchasePrice(
+                  product,
+                  product.product_variants?.find((v) => v.id === finalVariantId)
+                ))
+              : defaultLinePurchasePrice(product),
+            salePrice: isRestaurantPurchase
+              ? 0
+              : finalVariantId
+                ? (finalSalePrice ?? 0)
+                : product.sale_price_single || 0,
+            quantity: 1,
+            stock: product.current_stock,
+            batchNumber: itemBatch,
+            expiryDate: itemExpiry,
+          },
+        ];
+        if (options?.focusQtyAfter) {
+          const newIdx = next.length - 1;
+          queueMicrotask(() => focusPurchaseCartQty(newIdx));
+        }
+        return next;
+      });
     }
   }
 
@@ -1289,43 +1492,43 @@ export default function PurchasePage() {
         tax_amount: calculatedTaxAmount,
         status,
         payment_mode: paymentMode,
-        notes: notes.trim() || null,
+        notes: (() => {
+          const base = notes.trim();
+          if (!isRestaurantPurchase) return base || null;
+          const whNote = `Warehouse receive: ${purchaseDestinationLabel}`;
+          if (!base) return whNote;
+          if (base.toLowerCase().includes("warehouse receive:")) return base;
+          return `${base} | ${whNote}`;
+        })(),
         invoice_number: invoiceNumber.trim() || null,
         account_id: effectivePaid > 0 && selectedAccountId ? selectedAccountId : null,
+        destination_warehouse_id: purchaseDestinationWarehouseId,
         items: cart.map((item) => {
           const parentProd = products.find((p) => p.id === item.productId);
           const v = item.variantId
             ? parentProd?.product_variants?.find((x) => x.id === item.variantId)
             : undefined;
-          const q = item.quantity || 1;
-          const b = item.bonusQty || 0;
-          const p = item.purchasePrice || 0;
-          const lineGross = p * q;
-          const lineDisc = item.discountType === "percentage"
-            ? (lineGross * (item.discount || 0)) / 100
-            : (item.discount || 0);
-          const netBeforeTax = Math.max(0, lineGross - lineDisc);
-          const taxVal = item.taxPercent || 0;
-          const lineTax =
-            item.taxType === "flat" ? taxVal : netBeforeTax * (taxVal / 100);
-          const lineLandedTotal = netBeforeTax + lineTax;
-          const receivedUnits = q + b;
-          const landedUnitCost =
-            receivedUnits > 0 ? lineLandedTotal / receivedUnits : p;
+          const packSize = Number(v?.pack_size ?? 0);
+          const isPackingLine = Boolean(v?.is_packing) && packSize > 0;
+          const lineDisc =
+            item.discountType === "percentage"
+              ? ((item.purchasePrice || 0) * (item.quantity || 1) * (item.discount || 0)) / 100
+              : item.discount || 0;
+          const landedUnitCost = landedUnitFromPurchaseCartLine(item);
           return {
             product_id: item.productId,
             variant_id: item.variantId || null,
             quantity: item.quantity,
             bonus_quantity: item.bonusQty || 0,
             purchase_price: item.purchasePrice,
-            landed_unit_cost: Math.round(landedUnitCost * 10000) / 10000,
+            landed_unit_cost: landedUnitCost,
             sale_price: isRestaurantPurchase ? null : (item.salePrice ?? null),
             discount_amount: lineDisc,
             batch_number: item.batchNumber || null,
             expiry_date: item.expiryDate || null,
-            is_packing: !!v?.is_packing,
-            pack_size: v?.pack_size ?? null,
-            imeis: item.imeis || null,
+            is_packing: isPackingLine,
+            pack_size: isPackingLine ? packSize : v?.pack_size ?? null,
+            ...(item.imeis && item.imeis.length > 0 ? { imeis: item.imeis } : {}),
           };
         }),
       };
@@ -1341,7 +1544,23 @@ export default function PurchasePage() {
           items_count: cart.length,
           via: "atomic_update_purchase_order",
         });
-        toast.success("Purchase bill updated successfully! Stock & ledgers recalculated ✏️📦");
+        notifyLeadersAfterSuccess(
+          buildPurchaseUpdatedNotification({
+            shopId,
+            actorUserId: userId,
+            actorName: userName,
+            purchaseId: poId,
+            totalAmount: total,
+            itemsCount: cart.length,
+          })
+        );
+        {
+          const wacMsg = formatPurchaseFinalizeWacMessage(cart, products, {
+            updated: true,
+            stockTo: isRestaurantPurchase ? purchaseDestinationLabel : null,
+          });
+          toast.success(wacMsg.title, { description: wacMsg.description });
+        }
       } else {
         const saveResult = await executeOrQueue({
           shopId,
@@ -1368,8 +1587,42 @@ export default function PurchasePage() {
           supplier_id: selectedSupplierId || "walkin",
           items_count: cart.length,
           via: "receive_purchase_rpc",
+          destination_warehouse_id: purchasePayload.destination_warehouse_id,
         });
-        toast.success("Purchase saved! Stock & weighted avg price updated 📦");
+        if (
+          isRestaurantPurchase &&
+          purchaseDestinationWarehouseId &&
+          !saveResult.queued
+        ) {
+          notifyLeadersAfterSuccess(
+            buildWarehousePurchaseReceivedNotification({
+              shopId,
+              actorUserId: userId,
+              actorName: userName,
+              purchaseId: result.purchase_order_id,
+              warehouseName: purchaseDestinationLabel,
+              itemsCount: cart.length,
+              totalAmount: total,
+            })
+          );
+        } else {
+          notifyLeadersAfterSuccess(
+            buildPurchaseCreatedNotification({
+              shopId,
+              actorUserId: userId,
+              actorName: userName,
+              purchaseId: result.purchase_order_id,
+              totalAmount: total,
+              itemsCount: cart.length,
+            })
+          );
+        }
+        {
+          const wacMsg = formatPurchaseFinalizeWacMessage(cart, products, {
+            stockTo: isRestaurantPurchase ? purchaseDestinationLabel : null,
+          });
+          toast.success(wacMsg.title, { description: wacMsg.description });
+        }
       }
       
       // Multi-tab broadcast event
@@ -1417,6 +1670,31 @@ export default function PurchasePage() {
         return;
       }
 
+      let editDestWhId: string | null = null;
+      let stockRowsForEdit = ingredientStockRows;
+      if (isRestaurantPurchase && shopId) {
+        try {
+          const wh = await ensureRestaurantWarehouses(supabase, shopId);
+          const godown = findIngredientGodown(wh);
+          const kitchen = findKitchenStore(wh);
+          if (godown) setIngredientGodownId(godown.id);
+          if (kitchen) setKitchenStoreId(kitchen.id);
+          const receiveLabel = parseWarehouseReceiveNameFromNotes(po.notes);
+          const toKitchen =
+            !RESTAURANT_INGREDIENT_GODOWN_ENABLED || receiveLabel === KITCHEN_STORE_NAME;
+          setPurchaseReceiveTarget(toKitchen ? "kitchen" : "godown");
+          editDestWhId = toKitchen ? kitchen?.id ?? null : godown?.id ?? null;
+          const { data: stockData } = await supabase
+            .from("stock")
+            .select("id, product_id, warehouse_id, quantity_single")
+            .eq("shop_id", shopId);
+          stockRowsForEdit = (stockData ?? []) as StockRow[];
+          setIngredientStockRows(stockRowsForEdit);
+        } catch {
+          /* purchase edit still works */
+        }
+      }
+
       const { data: items, error: itemsErr } = await supabase
         .from("purchase_order_items")
         .select("*, products(id, name, unit, purchase_price_single, sale_price_single, current_stock, has_imei)")
@@ -1451,6 +1729,12 @@ export default function PurchasePage() {
           }
         }
 
+        const bookFallback = Number(prod?.current_stock ?? 0);
+        const stockAtBin =
+          isRestaurantPurchase && editDestWhId
+            ? warehouseBinQty(it.product_id, editDestWhId, stockRowsForEdit)
+            : bookFallback;
+
         populatedCart.push({
           productId: it.product_id,
           variantId: it.variant_id || undefined,
@@ -1458,7 +1742,7 @@ export default function PurchasePage() {
           packingName,
           purchasePrice: Number(it.unit_price) || 0,
           quantity: Number(it.quantity) || 1,
-          stock: prod?.current_stock ?? 0,
+          stock: stockAtBin,
           salePrice: vSalePrice,
           has_imei: !!prod?.has_imei,
           imeis: undefined,
@@ -1506,11 +1790,32 @@ export default function PurchasePage() {
       const populated: PODetailItem[] = [];
       for (const it of (items || [])) {
         let variantName = "";
+        let variantMeta: { packing_name?: string; is_packing?: boolean; pack_size?: number } | null =
+          null;
         if (it.variant_id) {
-          const { data: v } = await supabase.from("product_variants").select("packing_name").eq("id", it.variant_id).maybeSingle();
+          const { data: v } = await supabase
+            .from("product_variants")
+            .select("packing_name, is_packing, pack_size")
+            .eq("id", it.variant_id)
+            .maybeSingle();
+          variantMeta = v;
           variantName = v?.packing_name || "";
         }
-        populated.push({ ...it, productName: it.products?.name || "Unknown", unit: it.products?.unit || "unit", variantName });
+        const unit = it.products?.unit || "unit";
+        populated.push({
+          ...it,
+          productName: it.products?.name || "Unknown",
+          unit,
+          variantName,
+          qtyDisplay: formatPurchaseLineQtyDisplay({
+            quantity: Number(it.quantity) || 0,
+            bonusQty: Number(it.bonus_quantity) || 0,
+            unit,
+            packingName: variantName || undefined,
+            isPacking: !!variantMeta?.is_packing,
+            packSize: variantMeta?.pack_size,
+          }),
+        });
       }
       setSelectedPOItems(populated);
     } catch (err: any) { toast.error("Failed to load: " + err.message); }
@@ -1544,6 +1849,32 @@ export default function PurchasePage() {
         }
       );
 
+      if (shopId) {
+        notifyLeadersAfterSuccess(
+          buildPurchaseVoidedNotification({
+            shopId,
+            actorUserId: userId,
+            actorName: userName,
+            purchaseId: poId,
+          })
+        );
+      }
+
+      if (isRestaurantPurchase && shopId) {
+        try {
+          await fetch("/api/purchase/reverse-warehouse", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              shop_id: shopId,
+              purchase_order_id: poId,
+            }),
+          });
+        } catch {
+          /* book stock already reversed in RPC */
+        }
+      }
+
       toast.success("Purchase voided & stock reversed!");
       setIsDetailOpen(false);
       fetchHistory();
@@ -1559,7 +1890,7 @@ export default function PurchasePage() {
       const { default: autoTable } = await import("jspdf-autotable");
       const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
       doc.setFont("helvetica","bold");   doc.setFontSize(18); doc.setTextColor(30,41,59);
-      doc.text(shopName || "THE ACCOUNTS", 15, 20);
+      doc.text(shopName || "FALCON SWIFT", 15, 20);
       doc.setFont("helvetica","normal"); doc.setFontSize(9);  doc.setTextColor(100,116,139);
       doc.text("Purchase / Stock-In Bill", 15, 26);
       doc.setFont("helvetica","bold");   doc.setFontSize(12); doc.setTextColor(30,41,59);
@@ -1582,7 +1913,8 @@ export default function PurchasePage() {
             ? `${it.productName}\nBatch: ${it.batch_number}${it.expiry_date ? ` · Exp: ${it.expiry_date}` : ""}`
             : it.productName,
           it.variantName || it.unit || "-",
-          it.bonus_quantity ? `${it.quantity} (+${it.bonus_quantity} Free)` : it.quantity,
+          it.qtyDisplay ??
+            (it.bonus_quantity ? `${it.quantity} (+${it.bonus_quantity} Free)` : it.quantity),
           `Rs ${Number(it.unit_price).toLocaleString()}`,
           `Rs ${Number(it.subtotal).toLocaleString()}`
         ]),
@@ -1600,7 +1932,7 @@ export default function PurchasePage() {
       const bal = Number(po.total_amount)-Number(po.paid_amount);
       if (bal > 0) { doc.setTextColor(220,38,38); doc.text(`Outstanding: Rs ${bal.toLocaleString()}`, 130, finalY+12); }
       doc.setFont("helvetica","italic"); doc.setFontSize(7.5); doc.setTextColor(148,163,184);
-      doc.text("Powered by Falcon Swift", 15, 285);
+      doc.text("Powered by Falcon Shift", 15, 285);
       doc.save(`purchase_${po.id.slice(0,8)}.pdf`);
       toast.success("PDF downloaded!");
     } catch (err: any) { toast.error("PDF failed: " + err.message); }
@@ -1611,6 +1943,54 @@ export default function PurchasePage() {
   // ════════════════════════════════════════════════════════════════════════════
   return (
     <div className="space-y-0 font-sans text-slate-800">
+
+      {isRestaurantPurchase ? (
+        <>
+          <IngredientWarehouseWorkflowBanner compact godownName={purchaseDestinationLabel} />
+          {RESTAURANT_INGREDIENT_GODOWN_ENABLED ? (
+            <div className="mb-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
+              <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">
+                Receive purchased qty into
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPurchaseReceiveTarget("godown")}
+                  className={`rounded-xl border p-3 text-left text-xs transition-all ${
+                    purchaseReceiveTarget === "godown"
+                      ? "border-amber-500 bg-amber-50 ring-2 ring-amber-200"
+                      : "border-slate-200 hover:border-amber-300"
+                  }`}
+                >
+                  <div className="font-black text-amber-900">
+                    {INGREDIENT_GODOWN_NAME}
+                  </div>
+                  <p className="text-slate-600 mt-1 font-medium">
+                    Default — store first, issue to kitchen later.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPurchaseReceiveTarget("kitchen")}
+                  disabled={!kitchenStoreId}
+                  className={`rounded-xl border p-3 text-left text-xs transition-all disabled:opacity-50 ${
+                    purchaseReceiveTarget === "kitchen"
+                      ? "border-orange-500 bg-orange-50 ring-2 ring-orange-200"
+                      : "border-slate-200 hover:border-orange-300"
+                  }`}
+                >
+                  <div className="font-black text-orange-900">
+                    {KITCHEN_STORE_NAME} (direct)
+                  </div>
+                  <p className="text-slate-600 mt-1 font-medium">
+                    Outside / same-day delivery straight to prep — skips godown.
+                  </p>
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : null}
 
       {/* Header */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-end gap-2.5 pb-2.5 border-b border-slate-200/80 mb-3 max-w-full overflow-hidden font-sans">
@@ -1909,11 +2289,21 @@ export default function PurchasePage() {
                             {autocompleteResults.map((product, pIdx) => {
                             const isHighlighted = selectedSearchProductIndex === pIdx;
                             const options = getProductUnitOptions(product);
+                            const destBook = bookStockAtReceiveTarget(
+                              product.id,
+                              Number(product.current_stock ?? 0)
+                            );
+                            const stockLine = isRestaurantPurchase
+                              ? `${formatBookStockLabel(destBook, product.unit || "unit")} @ ${purchaseDestinationLabel}`
+                              : formatBookStockLabel(
+                                  Number(product.current_stock ?? 0),
+                                  product.unit || "unit"
+                                );
                             return (
                               <div
                                 key={product.id}
                                 onClick={() => {
-                                  addToCart(product);
+                                  addToCartFromSearch(product);
                                   setSearchQuery("");
                                   setIsSearchDropdownOpen(false);
                                 }}
@@ -1936,7 +2326,7 @@ export default function PurchasePage() {
                                   </div>
                                   <div className="flex flex-wrap items-center gap-1.5 mt-1">
                                     <div className={`text-[9.5px] font-bold ${isHighlighted ? "text-violet-200" : "text-zinc-400"}`}>
-                                      Stock: {product.current_stock} {product.unit || "unit"}
+                                      Stock: {stockLine}
                                     </div>
                                     <div className={`text-[9.5px] font-bold ${isHighlighted ? "text-violet-200" : "text-violet-400"}`}>
                                       Cost: Rs {product.purchase_price_single}
@@ -1948,7 +2338,7 @@ export default function PurchasePage() {
                                 <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                                   <button
                                     onClick={() => {
-                                      addToCart(product);
+                                      addToCartFromSearch(product);
                                       setSearchQuery("");
                                       setIsSearchDropdownOpen(false);
                                     }}
@@ -1963,6 +2353,7 @@ export default function PurchasePage() {
                                   {options.map(opt => (
                                     <button
                                       key={opt.id}
+                                      title={opt.stockLabel ? `Stock: ${opt.stockLabel}` : undefined}
                                       onClick={() => {
                                         addToCart(product, opt.id, opt.name, opt.purchasePrice);
                                         setSearchQuery("");
@@ -2144,9 +2535,13 @@ export default function PurchasePage() {
                           <th className="py-2.5 px-3 min-w-[180px] border-r border-slate-200">Product Name & Variant</th>
                           {isPharmacyOrAgri && <th className="py-2.5 px-2 w-[100px] border-r border-slate-200">Batch #</th>}
                           {isPharmacyOrAgri && <th className="py-2.5 px-2 w-[115px] border-r border-slate-200">Expiry Date</th>}
-                          <th className="py-2.5 px-2 w-[95px] text-center border-r border-slate-200">{isPharmacyOrAgri ? "Qty (Packs)" : "Qty"}</th>
+                          <th className="py-2.5 px-2 w-[95px] text-center border-r border-slate-200">
+                            {isPharmacyOrAgri ? "Qty (Packs)" : isRestaurantPurchase ? "Qty (purchase unit)" : "Qty"}
+                          </th>
                           {isPharmacyOrAgri && <th className="py-2.5 px-2 w-[85px] text-center border-r border-slate-200">Bonus (Free)</th>}
-                          <th className="py-2.5 px-2 w-[100px] text-right border-r border-slate-200">Trade Cost (Rs)</th>
+                          <th className="py-2.5 px-2 w-[100px] text-right border-r border-slate-200">
+                            {isRestaurantPurchase ? "Cost / pack (Rs)" : "Trade Cost (Rs)"}
+                          </th>
                           <th className="py-2.5 px-2 w-[105px] text-center border-r border-slate-200">Extra Disc</th>
                           <th className="py-2.5 px-2 w-[95px] text-center border-r border-slate-200 text-blue-700">Tax</th>
                           {!isRestaurantPurchase && (
@@ -2178,6 +2573,27 @@ export default function PurchasePage() {
 
                           const s = item.salePrice || 0;
                           const marginPct = effRate > 0 ? Math.round(((s - effRate) / effRate) * 100) : 0;
+                          const parentProd = products.find((prod) => prod.id === item.productId);
+                          const variantMeta = item.variantId
+                            ? parentProd?.product_variants?.find((v) => v.id === item.variantId)
+                            : undefined;
+                          const wacPreview =
+                            parentProd && (isRestaurantPurchase || variantMeta?.is_packing)
+                              ? previewPurchaseLineWac(
+                                  {
+                                    quantity: q,
+                                    bonus_quantity: b,
+                                    purchase_price: p,
+                                    landed_unit_cost: effRate,
+                                    discount_amount: d,
+                                    is_packing: !!variantMeta?.is_packing,
+                                    pack_size: variantMeta?.pack_size,
+                                    variant_id: item.variantId,
+                                  },
+                                  parentProd,
+                                  variantMeta
+                                )
+                              : null;
 
                           return (
                             <tr 
@@ -2209,11 +2625,10 @@ export default function PurchasePage() {
                                   </button>
                                 )}
 
-                                {(() => {
-                                  const parentProd = products.find(prod => prod.id === item.productId);
-                                  return (
-                                    <div className="mt-1 flex items-center gap-1.5 flex-wrap">
-                                      {parentProd && parentProd.product_variants && parentProd.product_variants.length > 0 ? (
+                                {parentProd ? (
+                                    <div className="mt-1 flex flex-col gap-0.5">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      {parentProd.product_variants && parentProd.product_variants.length > 0 ? (
                                         <select
                                           value={item.variantId || "base"}
                                           onChange={(e) => {
@@ -2233,7 +2648,7 @@ export default function PurchasePage() {
                                                   ...c,
                                                   variantId: opt.id,
                                                   packingName: opt.packing_name,
-                                                  purchasePrice: opt.purchase_price || 0,
+                                                  purchasePrice: mergeLinePurchasePrice(c.purchasePrice, parentProd, opt),
                                                   salePrice: opt.sale_price || 0
                                                 } : c));
                                               }
@@ -2241,9 +2656,25 @@ export default function PurchasePage() {
                                           }}
                                           className="text-[9.5px] bg-violet-50 border border-violet-200 rounded-md px-1.5 py-0.5 text-violet-900 font-extrabold focus:outline-none focus:ring-1 focus:ring-violet-500 cursor-pointer shadow-2xs max-w-[130px] truncate"
                                         >
-                                          <option value="base">Base ({parentProd.unit || "unit"}) - Rs {parentProd.purchase_price_single}</option>
+                                          {!(
+                                            isRestaurantPurchase &&
+                                            parentProd.product_variants.some(
+                                              (v) => v.is_packing && Number(v.pack_size ?? 0) > 0
+                                            )
+                                          ) ? (
+                                            <option value="base">
+                                              Base ({parentProd.unit || "unit"}) — Rs{" "}
+                                              {parentProd.purchase_price_single} / book
+                                            </option>
+                                          ) : null}
                                           {parentProd.product_variants.map((v: any) => (
-                                            <option key={v.id} value={v.id}>{v.packing_name} - Rs {v.purchase_price}</option>
+                                            <option key={v.id} value={v.id}>
+                                              {v.packing_name}
+                                              {v.is_packing && v.pack_size
+                                                ? ` (×${v.pack_size} ${parentProd.unit || "unit"})`
+                                                : ""}{" "}
+                                              — Rs {v.purchase_price} / pack
+                                            </option>
                                           ))}
                                         </select>
                                       ) : item.packingName ? (
@@ -2252,20 +2683,40 @@ export default function PurchasePage() {
                                         </div>
                                       ) : null}
 
-                                      {/* Quick Edit Packing Button in Cart */}
-                                      {parentProd && (
-                                        <button
-                                          type="button"
-                                          onClick={() => openEditPackingModal(parentProd, idx)}
-                                          className="text-[9px] font-black px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 transition-colors flex items-center gap-0.5 cursor-pointer shadow-2xs"
-                                          title="Edit or Fix Packing, Pack Size & Prices for this Product"
-                                        >
-                                          <div>⚙️ Packing</div>
-                                        </button>
-                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditPackingModal(parentProd, idx)}
+                                        className="text-[9px] font-black px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 transition-colors flex items-center gap-0.5 cursor-pointer shadow-2xs"
+                                        title="Edit packing, pack size & last cost"
+                                      >
+                                        <div>⚙️ Packing</div>
+                                      </button>
                                     </div>
-                                  );
-                                })()}
+                                    {wacPreview ? (
+                                      <motion.div layout className="max-w-[280px]">
+                                        <PurchaseUnitConversionHint
+                                          summary={wacPreview.conversion}
+                                          compact
+                                        />
+                                        <p className="text-[9px] font-bold text-indigo-950 leading-snug mt-0.5">
+                                          New WAC: Rs {wacPreview.nextWacPerBookUnit.toFixed(4)} /{" "}
+                                          {wacPreview.conversion.bookUnitLabel}
+                                          {variantMeta?.is_packing && variantMeta.pack_size ? (
+                                            <>
+                                              {" "}
+                                              · Rs {wacPreview.nextWacPerPurchaseUnit.toFixed(2)} /{" "}
+                                              {variantMeta.packing_name || "pack"}
+                                            </>
+                                          ) : null}
+                                          <span className="text-slate-600 font-semibold">
+                                            {" "}
+                                            (book {wacPreview.bookStockBefore} → {wacPreview.bookStockAfter})
+                                          </span>
+                                        </p>
+                                      </motion.div>
+                                    ) : null}
+                                    </div>
+                                  ) : null}
                               </td>
 
                               {/* Batch # Input */}
@@ -2939,7 +3390,9 @@ export default function PurchasePage() {
                         <p className={`font-extrabold text-xs ${isChoiceSelected ? "text-violet-900" : "text-slate-800"}`}>
                           {opt.name}
                         </p>
-                        <p className="text-[10px] text-slate-450">Stock: {opt.stock} units</p>
+                        <p className="text-[10px] text-slate-500 font-semibold">
+                          Stock: {opt.stockLabel ?? `${opt.stock} units`}
+                        </p>
                       </div>
                       <div className="text-right">
                         <div className={`block font-extrabold text-xs ${isChoiceSelected ? "text-violet-700" : "text-slate-900"}`}>

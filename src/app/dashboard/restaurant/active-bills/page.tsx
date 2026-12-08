@@ -7,7 +7,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { 
   Receipt, Search, Printer, CreditCard, ChevronRight, 
   Loader2, Check, X, Users, DollarSign, Clock, RefreshCw, AlertCircle,
-  Plus, Minus, Trash2, Edit, ChefHat
+  Plus, Minus, Trash2, Edit, ChefHat, Menu
 } from "lucide-react";
 import { useShop } from "@/context/ShopContext";
 import { useLanguage } from "@/context/LanguageContext";
@@ -19,13 +19,16 @@ import { DEFAULT_RECEIPT_SETTINGS } from "@/components/ReceiptTemplate";
 import {
   type RestaurantOrderStatus,
   RESTAURANT_ORDER_STATUS_LABELS,
-  canSettleOrder,
-  markBillPrinted,
   settleRestaurantOrder,
 } from "@/lib/restaurant-orders";
+import { useRestaurantShift } from "@/components/restaurant/RestaurantShiftContext";
+import {
+  RestaurantShiftGate,
+  requireOpenRestaurantShift,
+} from "@/components/restaurant/RestaurantShiftGate";
 import {
   countKitchenTicketsForInvoice,
-  dispatchKitchenTicket,
+  dispatchFullBillKitchenTicket,
   KITCHEN_POLL_INTERVAL_MS,
   shouldPollKitchenLive,
 } from "@/lib/restaurant-kitchen";
@@ -33,23 +36,26 @@ import {
   mapDbInvoiceItemsToReceiptLines,
   printRestaurantGuestBill,
   printRestaurantKOTDispatch,
+  printRestaurantRevisedGuestBill,
+  type RestaurantGuestBillInput,
 } from "@/lib/restaurant-receipt-print";
 import {
-  computeKitchenDispatchDelta,
-  computeKitchenPrepareActualLines,
+  runRestaurantBackgroundTask,
+  warnRestaurantBackgroundPrint,
+} from "@/lib/restaurant/pos-kot-background";
+import { notifyLeadersAfterSuccess } from "@/lib/notifications/client-emit";
+import { buildSaleEditedNotification } from "@/lib/notifications/builders";
+import {
   loadRestaurantBillEditPrefs,
   mapInvoiceRowsToHistoryItems,
   parseRestaurantEditHistory,
   persistRestaurantDraftBillEdit,
+  resolveRestaurantRevisedBillReprint,
   saveRestaurantBillEditPrefs,
   type RestaurantBillEditHistoryEntry,
   type RestaurantBillEditPrefs,
 } from "@/lib/restaurant-bill-edit";
-import {
-  invoiceDbItemToKitchenKotLine,
-  invoiceItemsToKitchenKotLines,
-  restaurantBillLineKey,
-} from "@/lib/restaurant-kot-line-build";
+import { invoiceItemsToKitchenKotLines } from "@/lib/restaurant-kot-line-build";
 import {
   companyRowToShopDetails,
   mergeRestaurantPrintProfile,
@@ -57,6 +63,7 @@ import {
 import {
   filterRiderStaff,
   isDeliveryService,
+  normalizeRestaurantPaymentMode,
   pickAccountForPayment,
   RESTAURANT_PAYMENT_MODES,
   riderLabel,
@@ -64,6 +71,12 @@ import {
   type RestaurantPaymentMode,
 } from "@/lib/restaurant-riders";
 import { RestaurantBillEditHistoryModal } from "@/components/restaurant/RestaurantBillEditHistoryModal";
+import { RestaurantDeskModuleTabs } from "@/components/restaurant/RestaurantDeskModuleTabs";
+import { RestaurantDeskSidebarPin } from "@/components/restaurant/RestaurantDeskSidebarPin";
+import {
+  RestaurantBillingBillTabBar,
+  type BillingBillTab,
+} from "@/components/restaurant/RestaurantBillingBillTabBar";
 
 type InvoiceItem = {
   id: string;
@@ -110,6 +123,11 @@ type DraftInvoice = {
   invoice_items: InvoiceItem[];
   tableName?: string; // Resolved dining table name if any
   tableId?: string; // Resolved dining table ID if any
+};
+
+type LoadDataOptions = {
+  /** Background refresh: no full-page spinner, preserve selection, scroll, and in-progress edits. */
+  silent?: boolean;
 };
 
 type DBTable = {
@@ -197,12 +215,13 @@ export default function ActiveBillsPage() {
   const [customers, setCustomers] = useState<Party[]>([]);
   const [receiptSettings, setReceiptSettings] = useState<any>(DEFAULT_RECEIPT_SETTINGS);
   const [companyDetails, setCompanyDetails] = useState<any>(null);
-  const [activeSession, setActiveSession] = useState<any | null>(null);
+  const { sessionId: registerSessionId } = useRestaurantShift();
   const [staff, setStaff] = useState<any[]>([]);
   const [selectedWaiterId, setSelectedWaiterId] = useState<string>("");
   const [selectedRiderId, setSelectedRiderId] = useState<string>("");
 
   const [loading, setLoading] = useState(true);
+  const [isQueueRefreshing, setIsQueueRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedBill, setSelectedBill] = useState<DraftInvoice | null>(null);
 
@@ -221,16 +240,29 @@ export default function ActiveBillsPage() {
 
   // Settlement & Checkout Modal States
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [checkoutEntry, setCheckoutEntry] = useState<"settle-print" | "payment-options">(
+    "settle-print"
+  );
   const [isSubmittingCheckout, setIsSubmittingCheckout] = useState(false);
   const [isSendingKot, setIsSendingKot] = useState(false);
-  const loadDataRef = useRef<() => Promise<void>>(async () => {});
+  const loadDataRef = useRef<(opts?: LoadDataOptions) => Promise<void>>(async () => {});
+  const billsRef = useRef<DraftInvoice[]>([]);
+  const selectedBillRef = useRef<DraftInvoice | null>(null);
+  const selectedBillIdRef = useRef<string | null>(null);
+  const workInProgressRef = useRef(false);
+  const queueListScrollRef = useRef<HTMLDivElement | null>(null);
+  const savedQueueScrollRef = useRef(0);
+  const lastSettledPrintRetryRef = useRef<RestaurantGuestBillInput | null>(null);
   const [kitchenTicketCount, setKitchenTicketCount] = useState(0);
+  const [isSettlingAndPrinting, setIsSettlingAndPrinting] = useState(false);
   const [paymentMode, setPaymentMode] = useState<RestaurantPaymentMode>("cash");
   const [selectedAccountId, setSelectedAccountId] = useState<string>("");
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>("walkin");
   const [receivedAmount, setReceivedAmount] = useState<number>(0);
   const [discountVal, setDiscountVal] = useState<number>(0);
   const [taxRateVal, setTaxRateVal] = useState<number>(0);
+  const [hiddenBillTabIds, setHiddenBillTabIds] = useState<Set<string>>(() => new Set());
+  const [showQueueList, setShowQueueList] = useState(false);
 
   const billLineSubtotal = (items: InvoiceItem[]) =>
     items.reduce(
@@ -268,6 +300,54 @@ export default function ActiveBillsPage() {
     if (shopId) setBillEditPrefs(loadRestaurantBillEditPrefs(shopId));
   }, [shopId]);
 
+  useEffect(() => {
+    billsRef.current = bills;
+  }, [bills]);
+
+  useEffect(() => {
+    selectedBillRef.current = selectedBill;
+    selectedBillIdRef.current = selectedBill?.id ?? null;
+  }, [selectedBill]);
+
+  useEffect(() => {
+    workInProgressRef.current =
+      isEditing ||
+      isCheckoutOpen ||
+      isSavingEdits ||
+      isSendingKot ||
+      isSubmittingCheckout;
+  }, [isEditing, isCheckoutOpen, isSavingEdits, isSendingKot, isSubmittingCheckout]);
+
+  const applySelectedBillFromQueue = (
+    mappedBills: DraftInvoice[],
+    opts?: { preserveIfMissing?: boolean }
+  ) => {
+    if (workInProgressRef.current) return;
+
+    if (billFromUrl) {
+      const target = mappedBills.find((b) => b.id === billFromUrl);
+      setSelectedBill(target || null);
+      return;
+    }
+
+    const prevId = selectedBillIdRef.current;
+    if (prevId) {
+      const updated = mappedBills.find((b) => b.id === prevId);
+      if (updated) {
+        setSelectedBill(updated);
+      } else if (!opts?.preserveIfMissing) {
+        setSelectedBill(mappedBills.length > 0 ? mappedBills[0] : null);
+      }
+      return;
+    }
+
+    if (mappedBills.length > 0) {
+      setSelectedBill(mappedBills[0]);
+    } else {
+      setSelectedBill(null);
+    }
+  };
+
   const getMinutesAgo = (timeStr: string) => {
     const diffMs = new Date().getTime() - new Date(timeStr).getTime();
     const diffMins = Math.floor(diffMs / 60000);
@@ -277,9 +357,20 @@ export default function ActiveBillsPage() {
     return `${diffHrs}h ago`;
   };
 
-  const loadData = async () => {
+  const loadData = async (options: LoadDataOptions = {}) => {
     if (!shopId) return;
+    const silent = options.silent === true;
+    const showBlockingLoader = !silent && billsRef.current.length === 0;
+
+    if (silent) {
+      if (queueListScrollRef.current) {
+        savedQueueScrollRef.current = queueListScrollRef.current.scrollTop;
+      }
+      setIsQueueRefreshing(true);
+    } else if (showBlockingLoader) {
     setLoading(true);
+    }
+
     try {
       // 1. Fetch tables
       const { data: tablesData } = await supabase
@@ -321,19 +412,22 @@ export default function ActiveBillsPage() {
         }
       }
 
-      setBills(mappedBills);
-
-      if (billFromUrl) {
-        const target = mappedBills.find((b) => b.id === billFromUrl);
-        setSelectedBill(target || null);
-      } else if (selectedBill) {
-        const updated = mappedBills.find((b) => b.id === selectedBill.id);
-        setSelectedBill(updated || null);
-      } else if (mappedBills.length > 0) {
-        setSelectedBill(mappedBills[0]);
-      } else {
-        setSelectedBill(null);
+      if (silent && workInProgressRef.current && selectedBillIdRef.current) {
+        const lockedId = selectedBillIdRef.current;
+        const frozen =
+          selectedBillRef.current?.id === lockedId
+            ? selectedBillRef.current
+            : billsRef.current.find((b) => b.id === lockedId);
+        if (frozen) {
+          mappedBills = mappedBills.map((b) => (b.id === lockedId ? frozen : b));
+          if (!mappedBills.some((b) => b.id === lockedId)) {
+            mappedBills = [frozen, ...mappedBills];
+          }
+        }
       }
+
+      setBills(mappedBills);
+      applySelectedBillFromQueue(mappedBills, { preserveIfMissing: silent });
 
       // 3. Fetch products
       const prodRes = await supabase
@@ -372,7 +466,7 @@ export default function ActiveBillsPage() {
         .eq("shop_id", shopId)
         .order("name", { ascending: true });
       setCashAccounts(accData || []);
-      if (accData && accData.length > 0) {
+      if (accData && accData.length > 0 && (!silent || !selectedAccountId)) {
         const cashInHand = accData.find((a: any) => a.name.toLowerCase() === "cash in hand");
         setSelectedAccountId(cashInHand ? cashInHand.id : accData[0].id);
       }
@@ -399,19 +493,7 @@ export default function ActiveBillsPage() {
         )
       );
 
-      // 8. Fetch active register session
-      if (userId) {
-        const { data: sessionData } = await supabase
-          .from("register_sessions")
-          .select("*")
-          .eq("shop_id", shopId)
-          .eq("user_id", userId)
-          .eq("status", "open")
-          .maybeSingle();
-        setActiveSession(sessionData || null);
-      }
-
-      // 9. Fetch Staff profiles for waiter/rider selectors
+      // 8. Fetch Staff profiles for waiter/rider selectors
       const { data: staffData } = await supabase
         .from("user_profiles")
         .select("id, name, role, phone, permissions")
@@ -422,7 +504,14 @@ export default function ActiveBillsPage() {
     } catch (err: any) {
       toast.error("Failed to load active bills: " + err.message);
     } finally {
-      setLoading(false);
+      if (showBlockingLoader) setLoading(false);
+      if (silent) {
+        setIsQueueRefreshing(false);
+        requestAnimationFrame(() => {
+          const el = queueListScrollRef.current;
+          if (el) el.scrollTop = savedQueueScrollRef.current;
+        });
+      }
     }
   };
 
@@ -430,36 +519,27 @@ export default function ActiveBillsPage() {
 
   useEffect(() => {
     if (!shopId) return;
-    void loadDataRef.current();
+    void loadDataRef.current({ silent: false });
 
     let pollId: ReturnType<typeof setInterval> | undefined;
     if (shouldPollKitchenLive()) {
       pollId = setInterval(() => {
-        void loadDataRef.current();
+        void loadDataRef.current({ silent: true });
       }, KITCHEN_POLL_INTERVAL_MS);
     }
-    const refreshOnFocus = () => void loadDataRef.current();
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") void loadDataRef.current();
-    };
-    window.addEventListener("focus", refreshOnFocus);
-    document.addEventListener("visibilitychange", onVisibility);
 
-    // Subscribe to live tables and invoices changes
     const realtimeChannel = supabase
       .channel("active_bills_realtime")
       .on("postgres_changes", { event: "*", schema: "public", table: "restaurant_tables", filter: `shop_id=eq.${shopId}` }, () => {
-        void loadDataRef.current();
+        void loadDataRef.current({ silent: true });
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "invoices", filter: `shop_id=eq.${shopId}` }, () => {
-        void loadDataRef.current();
+        void loadDataRef.current({ silent: true });
       })
       .subscribe();
 
     return () => {
       if (pollId) clearInterval(pollId);
-      window.removeEventListener("focus", refreshOnFocus);
-      document.removeEventListener("visibilitychange", onVisibility);
       supabase.removeChannel(realtimeChannel);
     };
   }, [shopId, supabase]);
@@ -486,6 +566,9 @@ export default function ActiveBillsPage() {
   }, [selectedBill?.id, supabase, bills]);
 
   const handleSendKitchenTicket = async () => {
+    if (!requireOpenRestaurantShift(registerSessionId, language === "en")) {
+      return;
+    }
     if (!shopId || !selectedBill) return;
     const lines = (selectedBill.invoice_items || []).map((item) => ({
       product_id: item.product_id,
@@ -500,12 +583,11 @@ export default function ActiveBillsPage() {
     }
     setIsSendingKot(true);
     try {
-      await dispatchKitchenTicket(supabase, {
+      await dispatchFullBillKitchenTicket(supabase, {
         shopId,
         invoiceId: selectedBill.id,
         tableId: selectedBill.tableId || null,
         waiterId: selectedBill.waiter_id || null,
-        lines,
       });
       const count = await countKitchenTicketsForInvoice(supabase, selectedBill.id);
       setKitchenTicketCount(count);
@@ -518,24 +600,38 @@ export default function ActiveBillsPage() {
         selectedBill.invoice_items || [],
         { productCategoryById }
       );
-      await printRestaurantKOTDispatch(
-        {
-          orderNumber: selectedBill.order_number,
-          tableName: selectedBill.tableName || null,
-          serviceType: selectedBill.service_type,
-          ...billGuestDetails(selectedBill),
-          items: fullBillKotLines,
-          settings: receiptSettings,
-          shopDetails: shopDetailsForPrint(),
-          companyRow: companyDetails,
-        },
-        { productIdToCategoryId: productCategoryById, lineMeta: fullBillKotLines },
-        { onError: (msg) => toast.error(msg) }
-      );
       toast.success(
         language === "en" ? "KOT sent - open Kitchen KDS or KOT Queue." : "KOT کچن میں - KDS کھولیں۔"
       );
-      await loadData();
+      void loadData({ silent: true });
+
+      const kotPrintArgs = {
+        orderNumber: selectedBill.order_number,
+        tableName: selectedBill.tableName || null,
+        serviceType: selectedBill.service_type,
+        ...billGuestDetails(selectedBill),
+        items: fullBillKotLines,
+        settings: receiptSettings,
+        shopDetails: shopDetailsForPrint(),
+        companyRow: companyDetails,
+      };
+      runRestaurantBackgroundTask(
+        "KOT print",
+        async () => {
+          let printError: string | undefined;
+          await printRestaurantKOTDispatch(
+            kotPrintArgs,
+            { productIdToCategoryId: productCategoryById, lineMeta: fullBillKotLines },
+            { onError: (msg) => { printError = msg; } }
+          );
+          if (printError) throw new Error(printError);
+        },
+        (msg) =>
+          warnRestaurantBackgroundPrint(
+            language === "en" ? "Kitchen slip did not print" : "کچن پرنٹ نہیں ہوا",
+            language === "en" ? `KOT is queued. ${msg}` : `KOT بھیج دیا۔ ${msg}`
+          )
+      );
     } catch (e: any) {
       toast.error(e.message || "Failed to send KOT");
     } finally {
@@ -591,6 +687,9 @@ export default function ActiveBillsPage() {
   };
 
   const handleSaveBillEdits = async () => {
+    if (!requireOpenRestaurantShift(registerSessionId, language === "en")) {
+      return;
+    }
     if (!selectedBill) return;
     if (editItems.length === 0) {
       toast.error("Cannot save an empty bill. Please settle or delete it.");
@@ -640,9 +739,21 @@ export default function ActiveBillsPage() {
           ? "Bill updated - reprint revised guest slip."
           : "بل اپڈیٹ - نیا بل پرنٹ کریں۔"
       );
+      if (shopId) {
+        notifyLeadersAfterSuccess(
+          buildSaleEditedNotification({
+            shopId,
+            actorUserId: userId,
+            actorName: userName,
+            invoiceId,
+            totalAmount: newNetTotal,
+            isRestaurant: true,
+          })
+        );
+      }
       setIsEditing(false);
 
-      await loadData();
+      await loadData({ silent: true });
 
       if (billEditPrefs.autoReprintAfterEdit) {
         const lines = mapDbInvoiceItemsToReceiptLines(
@@ -654,96 +765,77 @@ export default function ActiveBillsPage() {
           }))
         );
         const subtotal = lines.reduce((s, i) => s + i.unit_price * i.quantity, 0);
-        await printRestaurantGuestBill(
-          {
-            invoiceId,
-            orderNumber: selectedBill.order_number,
-            tableName: selectedBill.tableName || null,
-            serviceType: selectedBill.service_type,
-            ...billGuestDetails(selectedBill),
-            items: lines,
-            subtotal: newSubtotal || subtotal,
-            discount: selectedBill.discount || 0,
-            taxRate: selectedBill.tax_rate || 0,
-            taxAmount: newTaxAmount,
-            netTotal: newNetTotal,
-            settings: receiptSettings,
-            shopDetails: shopDetailsForPrint(),
-            companyRow: companyDetails,
-            createdAt: selectedBill.created_at,
-          },
-          {
-            onError: (msg) => toast.error(msg),
-          }
+        const autoPrintInput = {
+          invoiceId,
+          orderNumber: selectedBill.order_number,
+          tableName: selectedBill.tableName || null,
+          serviceType: selectedBill.service_type,
+          ...billGuestDetails(selectedBill),
+          items: lines,
+          subtotal: newSubtotal || subtotal,
+          discount: selectedBill.discount || 0,
+          taxRate: selectedBill.tax_rate || 0,
+          taxAmount: newTaxAmount,
+          netTotal: newNetTotal,
+          settings: receiptSettings,
+          shopDetails: shopDetailsForPrint(),
+          companyRow: companyDetails,
+          createdAt: selectedBill.created_at,
+        };
+        const revisedMeta = resolveRestaurantRevisedBillReprint(
+          updatedHistory,
+          newNetTotal
         );
+        if (revisedMeta) {
+          await printRestaurantRevisedGuestBill(
+            {
+              ...autoPrintInput,
+              ...revisedMeta,
+              showChangeDetails: billEditPrefs.showChangeDetailsOnReceipt,
+            },
+            { onError: (msg) => toast.error(msg) }
+          );
+        } else {
+          await printRestaurantGuestBill(autoPrintInput, {
+            onError: (msg) => toast.error(msg),
+          });
+        }
       }
 
-      const kitchenDelta = computeKitchenDispatchDelta(previousItems, nextItems);
-      const kitchenPrepareActual = computeKitchenPrepareActualLines(previousItems, nextItems);
+      const hasChanges = (historyEntry.changes?.length ?? 0) > 0;
       if (
         billEditPrefs.dispatchKitchenTicketOnBillEdit &&
-        kitchenDelta.length > 0 &&
+        hasChanges &&
         shopId
       ) {
-        await dispatchKitchenTicket(supabase, {
+        await dispatchFullBillKitchenTicket(supabase, {
           shopId,
           invoiceId,
           tableId: selectedBill.tableId || null,
           waiterId: selectedBill.waiter_id || null,
-          lines: kitchenDelta.map((d) => ({
-            product_id: d.product_id,
-            quantity: d.quantity,
-          })),
+          amendmentChanges: historyEntry.changes,
+          revisionNumber: updatedHistory.length,
+          editedBy: historyEntry.edited_by,
         });
       }
 
-      const hasChanges = (historyEntry.changes?.length ?? 0) > 0;
       if (billEditPrefs.autoPrintKotAfterBillEdit && hasChanges) {
         const productCategoryById = new Map<string, string>();
-        for (const row of selectedBill.invoice_items || []) {
+        for (const row of editItems) {
           const cid = (row.products as { category_id?: string } | null)?.category_id;
           if (row.product_id && cid) productCategoryById.set(row.product_id, cid);
         }
-        const prepKeys = new Set(
-          kitchenPrepareActual.map((d) =>
-            restaurantBillLineKey({
-              product_id: d.product_id,
-              packing_name: d.packing_name,
-            })
-          )
-        );
-        const kotFromEditRows = editItems
-          .filter((row) =>
-            prepKeys.has(
-              restaurantBillLineKey({
-                product_id: row.product_id,
-                packing_name: row.packing_name,
-              })
-            )
-          )
-          .map((row) =>
-            invoiceDbItemToKitchenKotLine(row, row.quantity, {
-              category_id: productCategoryById.get(row.product_id || "") ?? null,
-            })
-          );
-        const prepareNow = kotFromEditRows.map(
-          ({ name, quantity, sizeLabel, remarks, product_id, category_id }) => ({
-            name,
-            quantity,
-            sizeLabel,
-            remarks,
-            product_id,
-            category_id,
-          })
-        );
-        const lineMeta = prepareNow;
+        const fullBillKotLines = invoiceItemsToKitchenKotLines(editItems, {
+          productCategoryById,
+        });
+        const lineMeta = fullBillKotLines;
         await printRestaurantKOTDispatch(
           {
             orderNumber: selectedBill.order_number,
             tableName: selectedBill.tableName || null,
             serviceType: selectedBill.service_type,
             ...billGuestDetails(selectedBill),
-            items: prepareNow,
+            items: fullBillKotLines,
             settings: receiptSettings,
             shopDetails: shopDetailsForPrint(),
             companyRow: companyDetails,
@@ -753,7 +845,6 @@ export default function ActiveBillsPage() {
               editedBy: historyEntry.edited_by,
               changes: historyEntry.changes,
               showChangeDetails: billEditPrefs.showChangeDetailsOnKot,
-              prepareNow,
             },
           },
           { productIdToCategoryId: productCategoryById, lineMeta },
@@ -786,150 +877,46 @@ export default function ActiveBillsPage() {
     const subtotal = lines.reduce((s, i) => s + i.unit_price * i.quantity, 0);
     const discount = Number(selectedBill.discount) || 0;
     const taxAmount = Number(selectedBill.tax_amount) || 0;
-    await printRestaurantGuestBill(
-      {
-        invoiceId: selectedBill.id,
-        orderNumber: selectedBill.order_number,
-        tableName: selectedBill.tableName || null,
-        serviceType: selectedBill.service_type,
-        ...billGuestDetails(selectedBill),
-        items: lines,
-        subtotal,
-        discount,
-        taxRate: Number(selectedBill.tax_rate) || 0,
-        taxAmount,
-        netTotal: Number(selectedBill.total_amount) || Math.max(0, subtotal + taxAmount - discount),
-        settings: receiptSettings,
-        shopDetails: {
-          name: companyDetails?.name || shopName || "Restaurant",
-          phone: companyDetails?.phone || shopPhone,
-          address: companyDetails?.address || shopAddress,
-          email: companyDetails?.email || shopEmail,
-        },
-        companyRow: companyDetails,
-        createdAt: selectedBill.created_at,
+    const netTotal =
+      Number(selectedBill.total_amount) || Math.max(0, subtotal + taxAmount - discount);
+    const baseInput = {
+      invoiceId: selectedBill.id,
+      orderNumber: selectedBill.order_number,
+      tableName: selectedBill.tableName || null,
+      serviceType: selectedBill.service_type,
+      ...billGuestDetails(selectedBill),
+      items: lines,
+      subtotal,
+      discount,
+      taxRate: Number(selectedBill.tax_rate) || 0,
+      taxAmount,
+      netTotal,
+      settings: receiptSettings,
+      shopDetails: {
+        name: companyDetails?.name || shopName || "Restaurant",
+        phone: companyDetails?.phone || shopPhone,
+        address: companyDetails?.address || shopAddress,
+        email: companyDetails?.email || shopEmail,
       },
-      { onError: (msg) => toast.error(msg) }
+      companyRow: companyDetails,
+      createdAt: selectedBill.created_at,
+    };
+    const revised = resolveRestaurantRevisedBillReprint(
+      selectedBill.edit_history,
+      netTotal
     );
-  };
-
-  const handleOpenCheckout = () => {
-    if (!selectedBill) return;
-    const orderStatus = selectedBill.restaurant_order_status;
-    if (orderStatus && !canSettleOrder(orderStatus)) {
-      toast.error(language === "en"
-        ? "Print guest bill first before settlement."
-        : "ادائیگی سے پہلے مہمان کا بل پرنٹ کریں۔");
-      return;
-    }
-    setDiscountVal(selectedBill.discount || 0);
-    setTaxRateVal(selectedBill.tax_rate || 0);
-    setReceivedAmount(selectedBill.total_amount);
-    setSelectedCustomerId(selectedBill.party_id || "walkin");
-    setSelectedWaiterId(selectedBill.waiter_id || "");
-    setSelectedRiderId(selectedBill.rider_id || "");
-    setPaymentMode("cash");
-    if (cashAccounts.length) {
-      setSelectedAccountId(pickAccountForPayment(cashAccounts, "cash"));
-    }
-    setIsCheckoutOpen(true);
-  };
-
-  const handleCheckout = async () => {
-    if (!selectedBill || !shopId) return;
-    if (isDeliveryService(selectedBill.service_type) && !selectedRiderId) {
-      toast.error(
-        language === "en"
-          ? "Assign a rider before settling a delivery order."
-          : "ڈیلیوری بل سیٹل کرنے سے پہلے رائیڈر لگائیں۔"
-      );
-      return;
-    }
-    setIsSubmittingCheckout(true);
-    try {
-      const activeInvoiceId = selectedBill.id;
-
-      await settleRestaurantOrder(supabase, {
-        shopId,
-        invoiceId: activeInvoiceId,
-        items: selectedBill.invoice_items.map((item) => ({
-          product_id: item.product_id,
-          quantity: item.quantity,
-          unit_price: item.unit_price,
-          menu_size_id: item.menu_size_id,
-          packing_name: item.packing_name,
-        })),
-        netTotal,
-        taxAmount,
-        taxRate: taxRateVal,
-          discount: discountVal,
-        paymentMode,
-        receivedAmount,
-        partyId: selectedCustomerId === "walkin" ? null : selectedCustomerId,
-        accountId: paymentMode !== "credit" ? selectedAccountId : null,
-        registerSessionId: activeSession?.id || null,
-        waiterId: selectedWaiterId || null,
-        riderId: selectedRiderId || null,
-        tableId: selectedBill.tableId || null,
-      });
-
-      toast.success("Bill checked out - printing thermal receipt…");
-      setIsCheckoutOpen(false);
-
-      await printRestaurantGuestBill(
+    if (revised) {
+      await printRestaurantRevisedGuestBill(
         {
-          invoiceId: activeInvoiceId,
-          orderNumber: null,
-          tableName: selectedBill.tableName,
-          serviceType: selectedBill.service_type,
-          ...billGuestDetails(selectedBill),
-          customerName:
-            customers.find((c) => c.id === selectedCustomerId)?.name ||
-            selectedBill.customer_name ||
-            selectedBill.parties?.name ||
-            "Walk-in Guest",
-          customerPhone:
-            selectedBill.customer_phone ||
-            customers.find((c) => c.id === selectedCustomerId)?.phone ||
-            selectedBill.parties?.phone ||
-            null,
-          items: selectedBill.invoice_items.map((item) => ({
-            name: item.products?.name || "Item",
-            quantity: item.quantity,
-            unit_price: item.unit_price,
-          })),
-          subtotal,
-          discount: discountVal,
-          taxRate: taxRateVal,
-          taxAmount,
-          netTotal,
-          settings: receiptSettings,
-          shopDetails: {
-            name: companyDetails?.name || shopName || "Restaurant",
-            phone: companyDetails?.phone,
-            address: companyDetails?.address,
-            email: companyDetails?.email,
-          },
-          companyRow: companyDetails,
-          createdAt: selectedBill.created_at,
+          ...baseInput,
+          ...revised,
+          showChangeDetails: billEditPrefs.showChangeDetailsOnReceipt,
         },
-        {
-          onError: (msg) =>
-            toast.error(
-              language === "en"
-                ? `${msg} Set thermal as default printer in Windows.`
-                : `${msg} Windows میں تھرمل پرنٹر ڈیفالٹ کریں۔`
-            ),
-        }
+        { onError: (msg) => toast.error(msg) }
       );
-      
-      // Reload active queue
-      loadData();
-    } catch (err: any) {
-      toast.error("Checkout failed: " + err.message);
-    } finally {
-      setIsSubmittingCheckout(false);
+      return;
     }
+    await printRestaurantGuestBill(baseInput, { onError: (msg) => toast.error(msg) });
   };
 
   const shopDetailsForPrint = () =>
@@ -950,38 +937,285 @@ export default function ActiveBillsPage() {
     additionalCharges: Number(bill.additional_charges || 0),
   });
 
-  const printGuestReceipt = async (billObj: DraftInvoice) => {
-    if (billObj.status === "draft") {
-      try {
-        await markBillPrinted(supabase, billObj.id);
-        setBills((prev) =>
-          prev.map((b) =>
-            b.id === billObj.id
-              ? {
-                  ...b,
-                  restaurant_order_status: "bill_printed" as RestaurantOrderStatus,
-                  bill_printed_at: new Date().toISOString(),
-                }
-              : b
-          )
-        );
-        if (selectedBill?.id === billObj.id) {
-          setSelectedBill((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  restaurant_order_status: "bill_printed",
-                  bill_printed_at: new Date().toISOString(),
-                }
-              : prev
-          );
-        }
-      } catch (e: any) {
-        toast.error(e.message);
+  const runThermalGuestBillPrint = async (
+    input: RestaurantGuestBillInput
+  ): Promise<{ ok: boolean; error?: string }> => {
+    let errorMessage: string | undefined;
+    await printRestaurantGuestBill(input, {
+      onError: (msg) => {
+        errorMessage = msg;
+      },
+    });
+    if (errorMessage) return { ok: false, error: errorMessage };
+    return { ok: true };
+  };
+
+  const buildSettlementPrintInput = (
+    bill: DraftInvoice,
+    amounts: {
+      subtotal: number;
+      discountVal: number;
+      taxRateVal: number;
+      taxAmount: number;
+      netTotal: number;
+    },
+    customerLabel: { name: string; phone: string | null }
+  ): RestaurantGuestBillInput => {
+    const lines = mapDbInvoiceItemsToReceiptLines(bill.invoice_items || []);
+    return {
+      invoiceId: bill.id,
+      orderNumber: bill.order_number,
+      tableName: bill.tableName || null,
+      serviceType: bill.service_type,
+      ...billGuestDetails(bill),
+      customerName: customerLabel.name,
+      customerPhone: customerLabel.phone,
+      items: lines.length
+        ? lines
+        : bill.invoice_items.map((item) => ({
+            name: item.products?.name || "Item",
+          quantity: item.quantity,
+          unit_price: item.unit_price,
+          })),
+      subtotal: amounts.subtotal,
+      discount: amounts.discountVal,
+      taxRate: amounts.taxRateVal,
+      taxAmount: amounts.taxAmount,
+      netTotal: amounts.netTotal,
+      settings: receiptSettings,
+      shopDetails: shopDetailsForPrint(),
+      companyRow: companyDetails,
+      createdAt: bill.created_at,
+    };
+  };
+
+  const resolveSettlementContext = (bill: DraftInvoice) => {
+    return {
+          subtotal,
+      discountVal,
+      taxRateVal,
+          taxAmount,
+          netTotal,
+      paymentMode,
+      receivedAmount,
+      partyId: selectedCustomerId === "walkin" ? null : selectedCustomerId,
+      accountId:
+        paymentMode !== "credit"
+          ? selectedAccountId ||
+            (cashAccounts.length
+              ? pickAccountForPayment(cashAccounts, paymentMode)
+              : null)
+          : null,
+      waiterId: selectedWaiterId || null,
+      riderId: selectedRiderId || null,
+      customerName:
+        customers.find((c) => c.id === selectedCustomerId)?.name ||
+        bill.customer_name ||
+        bill.parties?.name ||
+        "Walk-in Guest",
+      customerPhone:
+        bill.customer_phone ||
+        customers.find((c) => c.id === selectedCustomerId)?.phone ||
+        bill.parties?.phone ||
+        null,
+    };
+  };
+
+  const initCheckoutFromBill = (bill: DraftInvoice) => {
+    setDiscountVal(bill.discount || 0);
+    setTaxRateVal(bill.tax_rate || 0);
+    setReceivedAmount(bill.total_amount);
+    setSelectedCustomerId(bill.party_id || "walkin");
+    setSelectedWaiterId(bill.waiter_id || "");
+    setSelectedRiderId(bill.rider_id || "");
+    const mode = normalizeRestaurantPaymentMode(bill.payment_mode);
+    setPaymentMode(mode);
+    if (cashAccounts.length) {
+      setSelectedAccountId(pickAccountForPayment(cashAccounts, mode));
+    } else {
+      setSelectedAccountId("");
+    }
+  };
+
+  const handleOpenCheckout = (entry: "settle-print" | "payment-options" = "payment-options") => {
+    if (!selectedBill) return;
+    if (!requireOpenRestaurantShift(registerSessionId, language === "en")) {
       return;
     }
+    setCheckoutEntry(entry);
+    initCheckoutFromBill(selectedBill);
+    setIsCheckoutOpen(true);
+  };
+
+  const beginSettleAndPrintFlow = () => {
+    if (!selectedBill) return;
+    if ((selectedBill.invoice_items?.length ?? 0) === 0) {
+      toast.error(language === "en" ? "This bill has no items." : "بل میں کوئی آئٹم نہیں۔");
+      return;
+    }
+    handleOpenCheckout("settle-print");
+  };
+
+  const handleSettleAndPrint = async (opts: { skipPrint?: boolean } = {}) => {
+    if (!selectedBill || !shopId) return;
+    const billSnapshot = { ...selectedBill, invoice_items: [...(selectedBill.invoice_items || [])] };
+
+    if ((billSnapshot.invoice_items?.length ?? 0) === 0) {
+      toast.error(language === "en" ? "This bill has no items." : "بل میں کوئی آئٹم نہیں۔");
+      return;
     }
 
+    if (!isCheckoutOpen) {
+      beginSettleAndPrintFlow();
+      return;
+    }
+
+    if (paymentMode !== "credit" && cashAccounts.length > 0 && !selectedAccountId) {
+      toast.error(
+        language === "en"
+          ? "Choose cash or bank and select which account receives the payment."
+          : "نقد یا بینک منتخب کریں اور اکاؤنٹ چنیں۔"
+      );
+      return;
+    }
+
+    const ctx = resolveSettlementContext(billSnapshot);
+
+    if (
+      ctx.paymentMode === "credit" &&
+      !ctx.partyId &&
+      ctx.receivedAmount < ctx.netTotal
+    ) {
+      toast.error(
+        language === "en"
+          ? "Choose a customer for credit settlement."
+          : "کریڈٹ کے لیے پارٹی منتخب کریں۔"
+      );
+      return;
+    }
+
+    if (ctx.paymentMode !== "credit" && cashAccounts.length > 0 && !ctx.accountId) {
+      toast.error(
+        language === "en"
+          ? "Select which cash or bank account receives this payment."
+          : "ادائیگی کا اکاؤنٹ منتخب کریں۔"
+      );
+      return;
+    }
+
+    setIsSubmittingCheckout(true);
+    setIsSettlingAndPrinting(true);
+    try {
+      const amounts = {
+        subtotal: ctx.subtotal,
+        discountVal: ctx.discountVal,
+        taxRateVal: ctx.taxRateVal,
+        taxAmount: ctx.taxAmount,
+        netTotal: ctx.netTotal,
+      };
+      const printInput = buildSettlementPrintInput(billSnapshot, amounts, {
+        name: ctx.customerName,
+        phone: ctx.customerPhone,
+      });
+
+      await settleRestaurantOrder(supabase, {
+        shopId,
+        invoiceId: billSnapshot.id,
+        items: billSnapshot.invoice_items.map((item) => ({
+          product_id: item.product_id,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+          menu_size_id: item.menu_size_id,
+          menu_size_name:
+            item.packing_name && !String(item.packing_name).startsWith("{")
+              ? item.packing_name
+              : null,
+          packing_name: item.packing_name,
+        })),
+        netTotal: ctx.netTotal,
+        taxAmount: ctx.taxAmount,
+        taxRate: ctx.taxRateVal,
+        discount: ctx.discountVal,
+        paymentMode: ctx.paymentMode,
+        receivedAmount: ctx.receivedAmount,
+        partyId: ctx.partyId,
+        accountId: ctx.accountId,
+        registerSessionId: registerSessionId || null,
+        waiterId: ctx.waiterId,
+        riderId: ctx.riderId,
+        tableId: billSnapshot.tableId || null,
+      });
+
+      lastSettledPrintRetryRef.current = printInput;
+      setIsCheckoutOpen(false);
+      setIsSubmittingCheckout(false);
+      setIsSettlingAndPrinting(false);
+      toast.success(
+        language === "en"
+          ? opts.skipPrint
+            ? "Bill settled — kitchen stock updated."
+            : "Bill settled — receipt printing in background."
+          : opts.skipPrint
+            ? "بل سیٹل — کچن اسٹاک اپڈیٹ۔"
+            : "بل سیٹل — رسید بیک گراؤنڈ میں۔"
+      );
+      void loadData({ silent: true });
+
+      if (!opts.skipPrint) {
+        runRestaurantBackgroundTask(
+          "Guest receipt",
+          async () => {
+            const printResult = await runThermalGuestBillPrint(printInput);
+            if (!printResult.ok) {
+              throw new Error(printResult.error || "Print failed");
+            }
+          },
+          (msg) =>
+            toast.warning(
+              language === "en" ? "Receipt did not print" : "رسید پرنٹ نہیں ہوئی",
+              {
+                description:
+              language === "en"
+                    ? `Payment is saved. ${msg}`
+                    : `ادائیگی محفوظ۔ ${msg}`,
+                action: {
+                  label: language === "en" ? "Retry print" : "دوبارہ پرنٹ",
+                  onClick: () => {
+                    void runThermalGuestBillPrint(printInput).then((r) => {
+                      if (r.ok) {
+                        toast.success(language === "en" ? "Receipt printed." : "رسید پرنٹ ہو گئی۔");
+                      } else {
+                        toast.error(r.error || "Print failed.");
+                      }
+                    });
+                  },
+                },
+              }
+            )
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Settlement failed.";
+      const paidSaved = msg.includes("Payment saved");
+      toast.error(
+        language === "en"
+          ? paidSaved
+            ? msg
+            : `Settlement failed: ${msg}`
+          : paidSaved
+            ? msg
+            : `سیٹلمنٹ ناکام: ${msg}`
+      );
+      if (paidSaved) {
+        await loadData({ silent: true });
+      }
+    } finally {
+      setIsSubmittingCheckout(false);
+      setIsSettlingAndPrinting(false);
+    }
+  };
+
+  const printGuestReceipt = async (billObj: DraftInvoice) => {
     const lines = mapDbInvoiceItemsToReceiptLines(billObj.invoice_items || []);
     const sub = lines.reduce((s, i) => s + i.unit_price * i.quantity, 0);
     const taxAmt = billObj.tax_amount || (sub * (billObj.tax_rate || 0)) / 100;
@@ -1000,20 +1234,20 @@ export default function ActiveBillsPage() {
         taxRate: billObj.tax_rate || 0,
         taxAmount: taxAmt,
         netTotal: net,
-        settings: receiptSettings,
+          settings: receiptSettings,
         shopDetails: shopDetailsForPrint(),
         companyRow: companyDetails,
         createdAt: billObj.created_at,
-      },
-      {
-        onError: (msg) =>
-          toast.error(
-            language === "en"
+        },
+        {
+          onError: (msg) =>
+            toast.error(
+              language === "en"
               ? `${msg} Set default thermal printer in Windows.`
               : `${msg} - Windows میں تھرمل پرنٹر ڈیفالٹ بنائیں`
-          ),
-      }
-    );
+            ),
+        }
+      );
     toast.success(language === "en" ? "Guest bill sent to thermal printer." : "بل تھرمل پرنٹر پر بھیجا گیا۔");
   };
 
@@ -1029,71 +1263,143 @@ export default function ActiveBillsPage() {
     );
   });
 
+  const tabbedBills = filteredBills.filter((b) => !hiddenBillTabIds.has(b.id));
+
+  const billingBillTabs: BillingBillTab[] = tabbedBills.map((b) => ({
+    id: b.id,
+    tableName: b.tableName,
+    orderNumber: b.order_number,
+    totalAmount: Number(b.total_amount ?? 0),
+    itemCount: b.invoice_items.reduce((sum, item) => sum + item.quantity, 0),
+    minutesAgo: getMinutesAgo(b.created_at),
+  }));
+
+  const selectBillById = (billId: string) => {
+    const found = bills.find((b) => b.id === billId);
+    if (!found) return;
+    setHiddenBillTabIds((prev) => {
+      if (!prev.has(billId)) return prev;
+      const next = new Set(prev);
+      next.delete(billId);
+      return next;
+    });
+    setSelectedBill(found);
+    setIsEditing(false);
+  };
+
+  const closeBillTab = (billId: string) => {
+    setHiddenBillTabIds((prev) => new Set(prev).add(billId));
+    if (selectedBill?.id === billId) {
+      const next = tabbedBills.find((b) => b.id !== billId);
+      setSelectedBill(next ?? null);
+      setIsEditing(false);
+    }
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const digit = Number(e.key);
+      if (digit >= 1 && digit <= 9 && tabbedBills[digit - 1]) {
+        e.preventDefault();
+        selectBillById(tabbedBills[digit - 1].id);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tabbedBills]);
+
   const filteredProducts = products.filter(p =>
     p.name.toLowerCase().includes(productSearch.toLowerCase())
   );
 
+  const langKey = language === "ur" ? "ur" : "en";
+
   if (!mounted) {
     return (
-      <div className="flex h-screen items-center justify-center bg-slate-50 w-full">
-        <Loader2 className="h-8 w-8 animate-spin text-blue-600" />
+      <div className="flex h-full min-h-[320px] items-center justify-center bg-slate-950 w-full">
+        <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
       </div>
     );
   }
 
   return (
-    <div className="p-6 max-w-[1600px] mx-auto space-y-6">
-      {/* Top Header Controls */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-100 pb-3">
-        <div>
-          <h1 className="text-xl font-black text-slate-900 tracking-tight">
+    <div className="flex flex-col h-full min-h-0 w-full overflow-hidden bg-slate-100 font-sans">
+      <div className="shrink-0 bg-zinc-950 text-white border-b border-zinc-800 px-3 py-2 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            className="md:hidden p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-900"
+            aria-label="Open menu"
+            onClick={() => window.dispatchEvent(new CustomEvent("open-sidebar"))}
+          >
+            <Menu size={18} />
+          </button>
+          <div className="min-w-0">
+          <h1 className="text-sm font-black tracking-tight">
             {language === "en" ? "Restaurant Billing Desk" : "ریستوراں بلنگ ڈیسک"}
           </h1>
-          <p className="text-xs text-slate-500 mt-0.5 max-w-xl">
+          <p className="text-[10px] text-zinc-400 mt-0.5 hidden sm:block">
             {language === "en"
-              ? "Settle, print, and queue bills - use POS (full menu) for bill edits with version history."
-              : "سیٹل و پرنٹ - بل ایڈٹ مکمل مینو کے لیے POS استعمال کریں۔"}
+              ? "Top tabs = open bills (POSRESTURANT style). Alt+1…9 to switch."
+              : "اوپر ٹیبز = کھلے بل · Alt+1…9"}
           </p>
+          </div>
         </div>
-        <div className="flex items-center gap-3 flex-wrap">
-          <Link href="/dashboard/restaurant/pos">
-            <Button variant="outline" className="border-slate-200 text-slate-600">
-              {language === "en" ? "Restaurant POS Desk" : "ریستوراں POS ڈیسک"}
-            </Button>
-          </Link>
-          <Link href="/dashboard/restaurant/kds">
-            <Button variant="outline" className="border-slate-200 text-slate-600">
-              <ChefHat className="mr-2 h-4 w-4" /> Kitchen KDS
-            </Button>
-          </Link>
-          <Link href="/dashboard/restaurant/kot">
-            <Button variant="outline" className="border-slate-200 text-slate-600">
-              KOT Queue
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <RestaurantDeskSidebarPin language={langKey} />
+          <Link href="/dashboard/settings">
+            <Button variant="ghost" size="sm" className="text-zinc-300 hover:text-white h-7 text-[10px]">
+              {language === "en" ? "Receipt" : "رسید"}
             </Button>
           </Link>
           <Button 
-            variant="outline" 
-            onClick={loadData}
-            className="border-slate-200 text-slate-600 hover:text-slate-800"
+            variant="ghost"
+            type="button"
+            size="sm"
+            onClick={() => setShowBillEditSettings((v) => !v)}
+            className="text-zinc-300 hover:text-white h-7 text-[10px]"
           >
-            <RefreshCw className="mr-2 h-4 w-4" /> 
-            {language === "en" ? "Refresh Queue" : "ریفریش"}
+            {language === "en" ? "Edit settings" : "سیٹنگ"}
           </Button>
-          <Link href="/dashboard/settings">
-            <Button variant="outline" size="sm" className="border-slate-200 text-slate-600 text-xs h-8">
-              {language === "en" ? "Receipt / Logo" : "رسید و لوگو"}
+          <Link href="/dashboard">
+            <Button variant="ghost" size="sm" className="text-zinc-400 hover:text-white h-7 text-[10px]">
+              Exit
             </Button>
           </Link>
-          <Button
-            variant="outline"
-            type="button"
-            onClick={() => setShowBillEditSettings((v) => !v)}
-            className="border-slate-200 text-slate-600"
-          >
-            {language === "en" ? "Bill edit settings" : "بل ایڈٹ سیٹنگ"}
-          </Button>
         </div>
       </div>
+
+      <RestaurantDeskModuleTabs language={langKey} emphasize="billing" />
+
+      <RestaurantShiftGate desk="billing" language={langKey}>
+      {bills.length > 0 && (
+        <RestaurantBillingBillTabBar
+          tabs={billingBillTabs}
+          activeBillId={selectedBill?.id ?? null}
+          onSelectBill={selectBillById}
+          onCloseBill={closeBillTab}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          onRefresh={() => void loadData({ silent: true })}
+          isRefreshing={isQueueRefreshing}
+          language={langKey}
+          showQueueList={showQueueList}
+          onToggleQueueList={() => setShowQueueList((v) => !v)}
+        />
+      )}
+
+      <div className="flex-1 min-h-0 overflow-auto p-3 md:p-4 space-y-4">
 
       {showBillEditSettings && shopId && (
         <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm space-y-3">
@@ -1183,7 +1489,7 @@ export default function ActiveBillsPage() {
       )}
 
       {/* Main Grid View */}
-      {loading ? (
+      {loading && bills.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20 gap-3">
           <Loader2 className="h-10 w-10 text-blue-600 animate-spin" />
           
@@ -1199,22 +1505,15 @@ export default function ActiveBillsPage() {
           
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start max-w-[1800px] mx-auto w-full">
           
-          {/* Active Queue List (Left Side - 5 Columns) */}
-          <div className="lg:col-span-5 space-y-4">
-            <div className="relative">
-              <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-              <Input 
-                type="text" 
-                placeholder={language === "en" ? "Search table or bill ID..." : "ٹیبل یا بل نمبر تلاش کریں..."}
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                className="pl-9 bg-white border-slate-200 rounded-xl"
-              />
-            </div>
-
-            <div className="space-y-3 max-h-[700px] overflow-y-auto pr-1">
+          {/* Queue list — optional side panel (tabs are primary) */}
+          {showQueueList && (
+          <div className="lg:col-span-4 space-y-3">
+            <div
+              ref={queueListScrollRef}
+              className="space-y-3 max-h-[700px] overflow-y-auto pr-1"
+            >
               <AnimatePresence>
                 {filteredBills.map((bill) => {
                   const isSelected = selectedBill?.id === bill.id;
@@ -1226,10 +1525,7 @@ export default function ActiveBillsPage() {
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: -10 }}
-                      onClick={() => {
-                        setSelectedBill(bill);
-                        setIsEditing(false); // Cancel edit on switch
-                      }}
+                      onClick={() => selectBillById(bill.id)}
                       className={`p-4 rounded-xl border transition-all duration-200 cursor-pointer shadow-sm relative overflow-hidden ${
                         isSelected 
                           ? "bg-slate-900 border-slate-900 text-white" 
@@ -1296,9 +1592,10 @@ export default function ActiveBillsPage() {
               </AnimatePresence>
             </div>
           </div>
+          )}
 
-          {/* Bill Detail Display (Right Side - 7 Columns) */}
-          <div className="lg:col-span-7">
+          {/* Bill Detail — main workspace */}
+          <div className={showQueueList ? "lg:col-span-8" : "lg:col-span-12"}>
             {selectedBill ? (
               <div className="bg-white border border-slate-100 rounded-2xl p-6 shadow-sm space-y-6">
                 
@@ -1400,15 +1697,30 @@ export default function ActiveBillsPage() {
                           className="border-slate-200 text-slate-700 hover:text-slate-800"
                         >
                           <Printer className="mr-2 h-4 w-4" /> 
-                          {language === "en" ? "Print Guest Bill" : "سلپ پرنٹ کریں"}
+                          {language === "en" ? "Print slip only" : "صرف سلپ پرنٹ"}
                         </Button>
                         <Button 
-                          onClick={handleOpenCheckout}
-                          disabled={!!selectedBill.restaurant_order_status && !canSettleOrder(selectedBill.restaurant_order_status)}
+                          variant="outline"
+                          onClick={() => handleOpenCheckout("payment-options")}
+                          className="border-slate-200 text-slate-700"
+                        >
+                          {language === "en" ? "Payment options" : "ادائیگی"}
+                        </Button>
+                        <Button 
+                          onClick={beginSettleAndPrintFlow}
+                          disabled={
+                            isSubmittingCheckout ||
+                            isSettlingAndPrinting ||
+                            (selectedBill.invoice_items?.length ?? 0) === 0
+                          }
                           className="bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-200 disabled:opacity-50"
                         >
+                          {isSettlingAndPrinting ? (
+                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          ) : (
                           <CreditCard className="mr-2 h-4 w-4" /> 
-                          {language === "en" ? "Settle / Checkout" : "چیک آؤٹ بل"}
+                          )}
+                          {language === "en" ? "Settle & Print" : "سیٹل و پرنٹ"}
                         </Button>
                       </>
                     )}
@@ -1569,13 +1881,19 @@ export default function ActiveBillsPage() {
               </div>
             ) : (
               <div className="bg-white border border-slate-100 rounded-2xl p-12 text-center shadow-sm">
-                <p className="text-slate-500 text-xs">Select a bill from the queue on the left to view details.</p>
+                <p className="text-slate-500 text-xs">
+                  {language === "en"
+                    ? "Select a bill tab above (or Show list) to view details."
+                    : "اوپر بل ٹیب منتخب کریں یا لسٹ دکھائیں۔"}
+                </p>
               </div>
             )}
           </div>
 
         </div>
       )}
+
+      </div>
 
       {/* Settle Settlement Checkout Modal Dialog */}
       {isCheckoutOpen && selectedBill && (
@@ -1590,9 +1908,19 @@ export default function ActiveBillsPage() {
             <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50">
               <div>
                 <h3 className="font-bold text-slate-800 flex items-center gap-1.5">
-                  <CreditCard className="text-blue-600 h-5 w-5" /> Settle Table Bill
+                  <CreditCard className="text-blue-600 h-5 w-5" />
+                  {checkoutEntry === "settle-print"
+                    ? language === "en"
+                      ? "Settle & Print"
+                      : "سیٹل و پرنٹ"
+                    : language === "en"
+                      ? "Payment options"
+                      : "ادائیگی"}
                 </h3>
-                <p className="text-slate-500 text-[10px] mt-0.5">Settle bill #{selectedBill.id.slice(0, 8).toUpperCase()} - {selectedBill.tableName}</p>
+                <p className="text-slate-500 text-[10px] mt-0.5">
+                  #{selectedBill.id.slice(0, 8).toUpperCase()}
+                  {selectedBill.tableName ? ` · ${selectedBill.tableName}` : ""}
+                </p>
               </div>
               <button 
                 onClick={() => setIsCheckoutOpen(false)}
@@ -1604,10 +1932,19 @@ export default function ActiveBillsPage() {
 
             {/* Modal Body */}
             <div className="p-6 space-y-4">
+              {checkoutEntry === "settle-print" && (
+                <p className="text-xs text-blue-800 bg-blue-50 border border-blue-100 rounded-lg px-3 py-2">
+                  {language === "en"
+                    ? "Choose how the guest paid (cash or bank), then confirm to print the receipt and settle in one step."
+                    : "نقد یا بینک منتخب کریں، پھر ایک قدم میں پرنٹ و سیٹل کنفرم کریں۔"}
+                </p>
+              )}
               
               {/* Payment Mode Selection */}
               <div>
-                <label className="block text-xs font-bold text-slate-600 uppercase mb-2">Payment Mode</label>
+                <label className="block text-xs font-bold text-slate-600 uppercase mb-2">
+                  {language === "en" ? "Payment method" : "ادائیگی کا طریقہ"}
+                </label>
                 <div className="grid grid-cols-5 gap-1.5">
                   {RESTAURANT_PAYMENT_MODES.map((mode) => (
                     <button
@@ -1671,7 +2008,7 @@ export default function ActiveBillsPage() {
               {isDeliveryService(selectedBill.service_type) && (
                 <div>
                   <label className="block text-xs font-bold text-slate-600 uppercase mb-1.5">
-                    Delivery rider (required)
+                    {language === "en" ? "Delivery rider (optional)" : "ڈیلیوری رائیڈر (اختیاری)"}
                   </label>
                   <select
                     value={selectedRiderId}
@@ -1691,7 +2028,15 @@ export default function ActiveBillsPage() {
               {/* Cash Account Selection */}
               {paymentMode !== "credit" && (
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 uppercase mb-1.5">Deposit Cash Account</label>
+                  <label className="block text-xs font-bold text-slate-600 uppercase mb-1.5">
+                    {paymentMode === "bank" || paymentMode === "card"
+                      ? language === "en"
+                        ? "Deposit bank account"
+                        : "بینک اکاؤنٹ"
+                      : language === "en"
+                        ? "Deposit cash account"
+                        : "کیش اکاؤنٹ"}
+                  </label>
                   <select
                     value={selectedAccountId}
                     onChange={e => setSelectedAccountId(e.target.value)}
@@ -1767,7 +2112,7 @@ export default function ActiveBillsPage() {
             </div>
 
             {/* Modal Footer Actions */}
-            <div className="p-4 border-t border-slate-100 flex justify-end gap-2 bg-slate-50">
+            <div className="p-4 border-t border-slate-100 flex justify-end gap-2 bg-slate-50 flex-wrap">
               <Button 
                 variant="outline" 
                 onClick={() => setIsCheckoutOpen(false)}
@@ -1776,16 +2121,31 @@ export default function ActiveBillsPage() {
                 Cancel
               </Button>
               <Button 
-                onClick={handleCheckout}
-                disabled={isSubmittingCheckout || (paymentMode === "credit" && selectedCustomerId === "walkin" && remainingDue > 0)}
+                variant="outline"
+                onClick={() => void handleSettleAndPrint({ skipPrint: true })}
+                disabled={
+                  isSubmittingCheckout ||
+                  (paymentMode === "credit" && selectedCustomerId === "walkin" && remainingDue > 0)
+                }
+                className="border-slate-200"
+              >
+                {language === "en" ? "Settle only" : "صرف سیٹل"}
+              </Button>
+              <Button 
+                onClick={() => void handleSettleAndPrint()}
+                disabled={
+                  isSubmittingCheckout ||
+                  (paymentMode === "credit" && selectedCustomerId === "walkin" && remainingDue > 0)
+                }
                 className="bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-100 font-bold"
               >
                 {isSubmittingCheckout ? (
                   <>
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Processing...
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    {language === "en" ? "Processing…" : "جاری…"}
                   </>
                 ) : (
-                  "Complete Settlement"
+                  language === "en" ? "Settle & Print" : "سیٹل و پرنٹ"
                 )}
               </Button>
             </div>
@@ -1823,6 +2183,7 @@ export default function ActiveBillsPage() {
         }))}
         language={language === "ur" ? "ur" : "en"}
       />
+      </RestaurantShiftGate>
 
     </div>
   );

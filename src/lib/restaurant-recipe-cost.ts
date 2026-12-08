@@ -1,5 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { expandInvoiceLinesForRestaurantStock } from "@/lib/restaurant-deal-invoice-lines";
+import {
+  applyKitchenStockDeltaForRequirements,
+  validateKitchenStockForRequirements,
+} from "@/lib/warehouse/ingredient-warehouse";
 
 /** Money / COGS display (4 dp - recipe floats stay full precision until here). */
 export function roundMoney(value: number, decimals = 4): number {
@@ -179,6 +183,32 @@ export function invoiceLineCostKey(line: InvoiceLineForCost): string {
   return `${line.product_id}:${line.menu_size_id || ""}:${line.packing_name || ""}`;
 }
 
+/** Recipe BOM matching needs size labels — resolve from restaurant_menu_sizes when only id is stored. */
+export async function enrichInvoiceCostLinesWithSizeNames(
+  supabase: SupabaseClient,
+  lines: InvoiceLineForCost[]
+): Promise<InvoiceLineForCost[]> {
+  const sizeIds = [...new Set(lines.map((l) => l.menu_size_id).filter(Boolean))] as string[];
+  if (!sizeIds.length) return lines;
+
+  const { data: sizeRows } = await supabase
+    .from("restaurant_menu_sizes")
+    .select("id, size_name")
+    .in("id", sizeIds);
+
+  const nameById = new Map((sizeRows || []).map((r) => [r.id, r.size_name as string]));
+
+  return lines.map((line) => {
+    const fromId = line.menu_size_id ? nameById.get(line.menu_size_id) : undefined;
+    const menu_size_name =
+      line.menu_size_name?.trim() ||
+      fromId?.trim() ||
+      (line.packing_name && !line.packing_name.startsWith("{") ? line.packing_name : null) ||
+      undefined;
+    return menu_size_name ? { ...line, menu_size_name } : line;
+  });
+}
+
 /** Per-unit COGS for each invoice line at current ingredient prices (snapshot at settle). */
 export async function computeLineUnitCogsMap(
   supabase: SupabaseClient,
@@ -264,7 +294,8 @@ export async function buildStockRequirementsForLine(
   productId: string,
   quantity: number,
   menuSizeId?: string | null,
-  menuSizeName?: string | null
+  menuSizeName?: string | null,
+  opts?: { recipeOnly?: boolean }
 ): Promise<StockRequirement[]> {
   const recipesByProduct = await fetchRecipesForProducts(supabase, [productId]);
   const all = recipesByProduct[productId] || [];
@@ -277,46 +308,127 @@ export async function buildStockRequirementsForLine(
     }));
   }
 
+  if (opts?.recipeOnly) return [];
+
   return [{ ingredient_product_id: productId, quantity: roundStockQty(quantity) }];
+}
+
+export type RestaurantStockDeltaOpts = {
+  /** When set, deduct/restore only Kitchen Store bins (not godown). */
+  kitchenOnly?: boolean;
+  shopId?: string;
+  /** Skip finished-goods fallback when dish has no recipe BOM. */
+  recipeOnly?: boolean;
+  /** On settle: if BOM missing for a line, deduct that product qty from kitchen. */
+  settleFallbackNoRecipe?: boolean;
+  /** Settings → allow negative stock: kitchen may go below zero on settle. */
+  allowNegative?: boolean;
+};
+
+export async function collectStockRequirementsForLines(
+  supabase: SupabaseClient,
+  lines: InvoiceLineForCost[],
+  opts?: {
+    recipeOnly?: boolean;
+    settleFallbackNoRecipe?: boolean;
+  }
+): Promise<StockRequirement[]> {
+  const expanded = await expandInvoiceLinesForRestaurantStock(supabase, lines);
+  const allReqs: StockRequirement[] = [];
+  for (const line of expanded) {
+    let reqs = await buildStockRequirementsForLine(
+      supabase,
+      line.product_id,
+      line.quantity,
+      line.menu_size_id,
+      sizeNameFromLine(line),
+      { recipeOnly: opts?.recipeOnly ?? true }
+    );
+    if (!reqs.length && opts?.settleFallbackNoRecipe) {
+      reqs = await buildStockRequirementsForLine(
+        supabase,
+        line.product_id,
+        line.quantity,
+        line.menu_size_id,
+        sizeNameFromLine(line),
+        { recipeOnly: false }
+      );
+    }
+    for (const req of reqs) {
+      const qty = roundStockQty(req.quantity);
+      if (qty <= 0) continue;
+      allReqs.push({ ...req, quantity: qty });
+    }
+  }
+  return allReqs;
 }
 
 async function applyStockDeltaForInvoiceLines(
   supabase: SupabaseClient,
   lines: InvoiceLineForCost[],
-  direction: "deduct" | "restore"
+  direction: "deduct" | "restore",
+  opts?: RestaurantStockDeltaOpts
 ): Promise<void> {
-  const expanded = await expandInvoiceLinesForRestaurantStock(supabase, lines);
-  const rpc = direction === "deduct" ? "decrement_product_stock" : "increment_product_stock";
-  for (const line of expanded) {
-    const reqs = await buildStockRequirementsForLine(
+  const allReqs = await collectStockRequirementsForLines(supabase, lines, {
+    recipeOnly: opts?.recipeOnly,
+    settleFallbackNoRecipe: opts?.settleFallbackNoRecipe,
+  });
+  if (!allReqs.length) return;
+
+  if (opts?.kitchenOnly && opts.shopId) {
+    await applyKitchenStockDeltaForRequirements(
       supabase,
-      line.product_id,
-      line.quantity,
-      line.menu_size_id,
-      sizeNameFromLine(line)
+      opts.shopId,
+      allReqs,
+      direction,
+      { allowNegative: opts.allowNegative }
     );
-    for (const req of reqs) {
-      const qty = roundStockQty(req.quantity);
-      if (qty <= 0) continue;
-      await supabase.rpc(rpc, {
-        p_id: req.ingredient_product_id,
-        qty,
-      });
-    }
+    return;
+  }
+
+  const rpc = direction === "deduct" ? "decrement_product_stock" : "increment_product_stock";
+  for (const req of allReqs) {
+    await supabase.rpc(rpc, {
+      p_id: req.ingredient_product_id,
+      qty: req.quantity,
+    });
   }
 }
 
 export async function deductStockForInvoiceLines(
   supabase: SupabaseClient,
-  lines: InvoiceLineForCost[]
+  lines: InvoiceLineForCost[],
+  opts?: RestaurantStockDeltaOpts
 ): Promise<void> {
-  await applyStockDeltaForInvoiceLines(supabase, lines, "deduct");
+  await applyStockDeltaForInvoiceLines(supabase, lines, "deduct", opts);
+}
+
+/** Dry-run kitchen bins — throws before settle when stock enforcement is on. */
+export async function validateKitchenStockForInvoiceLines(
+  supabase: SupabaseClient,
+  shopId: string,
+  lines: InvoiceLineForCost[],
+  opts?: {
+    allowNegative?: boolean;
+    recipeOnly?: boolean;
+    settleFallbackNoRecipe?: boolean;
+  }
+): Promise<void> {
+  const allReqs = await collectStockRequirementsForLines(supabase, lines, {
+    recipeOnly: opts?.recipeOnly ?? true,
+    settleFallbackNoRecipe: opts?.settleFallbackNoRecipe,
+  });
+  if (!allReqs.length || opts?.allowNegative) return;
+  await validateKitchenStockForRequirements(supabase, shopId, allReqs, {
+    allowNegative: false,
+  });
 }
 
 /** Restore BOM ingredients after a pending (not-started) cancel. */
 export async function restoreStockForInvoiceLines(
   supabase: SupabaseClient,
-  lines: InvoiceLineForCost[]
+  lines: InvoiceLineForCost[],
+  opts?: RestaurantStockDeltaOpts
 ): Promise<void> {
-  await applyStockDeltaForInvoiceLines(supabase, lines, "restore");
+  await applyStockDeltaForInvoiceLines(supabase, lines, "restore", opts);
 }

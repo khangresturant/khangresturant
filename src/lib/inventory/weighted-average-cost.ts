@@ -21,16 +21,34 @@ export function incomingUnitFromPurchaseItem(item: ReceivePurchaseItem): {
   return { effectiveQty, effectiveUnit };
 }
 
-/** (oldQty × oldCost + newQty × newCost) ÷ totalQty */
+/**
+ * Book/pack cost from DB — `0` means unset at product setup, not a real WAC.
+ */
+export function storedUnitCost(stored: number | null | undefined): number {
+  const n = Number(stored ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** (oldQty × oldCost + newQty × newCost) ÷ totalQty — ignores uncosted (0) legacy rate. */
 export function weightedAverageUnitCost(
   oldQty: number,
   oldUnitCost: number,
   addQty: number,
   incomingUnitCost: number
 ): number {
-  const newQty = oldQty + addQty;
-  if (newQty <= 0) return incomingUnitCost;
-  const blended = (oldQty * oldUnitCost + addQty * incomingUnitCost) / newQty;
+  const oldQ = Number(oldQty) || 0;
+  const addQ = Number(addQty) || 0;
+  const oldC = storedUnitCost(oldUnitCost);
+  const inC = Number(incomingUnitCost ?? 0);
+
+  if (addQ <= 0) return oldC > 0 ? oldC : inC;
+  if (!Number.isFinite(inC) || inC <= 0) return oldC;
+  /** First priced receive after 0 placeholder — use supplier rate, not diluted by old qty. */
+  if (oldC <= 0) return Math.round(inC * 10000) / 10000;
+
+  const newQty = oldQ + addQ;
+  if (newQty <= 0) return Math.round(inC * 10000) / 10000;
+  const blended = (oldQ * oldC + addQ * inC) / newQty;
   return Math.round(blended * 10000) / 10000;
 }
 
@@ -57,7 +75,7 @@ export function applyPurchaseLineStockWac(
     if (vIdx >= 0) {
       const v = variants[vIdx];
       const oldVarStock = Number(v.stock_quantity ?? 0);
-      const oldVarPrice = Number(v.purchase_price ?? effectiveUnit);
+      const oldVarPrice = storedUnitCost(v.purchase_price as number);
       const newVarStock = oldVarStock + effectiveQty;
       const newVarPrice = weightedAverageUnitCost(
         oldVarStock,
@@ -80,7 +98,7 @@ export function applyPurchaseLineStockWac(
         const pricePerBase = effectiveUnit / packSize;
         const addBaseUnits = effectiveQty * packSize;
         const oldProdStock = Number(pr.current_stock ?? 0);
-        const oldProdPrice = Number(pr.purchase_price_single ?? pricePerBase);
+        const oldProdPrice = storedUnitCost(pr.purchase_price_single as number);
         const newProdStock = oldProdStock + addBaseUnits;
         const newProdPrice = weightedAverageUnitCost(
           oldProdStock,
@@ -111,7 +129,7 @@ export function applyPurchaseLineStockWac(
   if (pIdx < 0) return;
   const pr = products[pIdx];
   const oldStock = Number(pr.current_stock ?? 0);
-  const oldPrice = Number(pr.purchase_price_single ?? effectiveUnit);
+  const oldPrice = storedUnitCost(pr.purchase_price_single as number);
   const newStock = oldStock + effectiveQty;
   const newPrice = weightedAverageUnitCost(oldStock, oldPrice, effectiveQty, effectiveUnit);
   products[pIdx] = {

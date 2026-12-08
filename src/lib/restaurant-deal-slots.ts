@@ -121,8 +121,11 @@ export function buildDealStockMeta(
   return parts.join("|");
 }
 
-export function isDealInvoicePacking(packingName?: string | null): boolean {
-  return (packingName || "").includes("DEAL_ID:");
+export function isDealInvoicePacking(
+  packingName?: string | null,
+  customName?: string | null
+): boolean {
+  return isDealInvoiceLine(packingName, customName);
 }
 
 /** Human-readable slot picks for receipts / reports (deal name stays the main title). */
@@ -153,8 +156,9 @@ export function restaurantReceiptItemLabels(
 ): RestaurantReceiptItemLabels {
   const productBase = (productName || "Item").replace(/^\s*🎯\s*/, "").trim();
   const customBase = customName?.replace(/^\s*🎯\s*/, "").trim() || "";
-  if (isDealInvoicePacking(packingName)) {
-    const meta = parseDealStockMeta(packingName);
+  if (isDealInvoicePacking(packingName, customName)) {
+    const metaRaw = dealMetaStringFromInvoiceLine(packingName, customName);
+    const meta = metaRaw ? parseDealStockMeta(metaRaw) : null;
     const dealTitle =
       meta?.dealName?.trim() ||
       (meta?.dealId && dealNameById?.[meta.dealId]?.trim()) ||
@@ -162,7 +166,7 @@ export function restaurantReceiptItemLabels(
       "Deal";
     return {
       title: dealTitle,
-      detail: buildDealReceiptIncludes(packingName),
+      detail: buildDealReceiptIncludes(metaRaw),
     };
   }
   const base = customBase || productBase;
@@ -180,6 +184,44 @@ export function invoiceItemDisplayName(
   packingName?: string | null
 ): string {
   return restaurantReceiptItemLabels(productName, packingName).title;
+}
+
+/** Full deal payload may live in custom_name (TEXT) while packing_name stays short DEAL_ID:uuid. */
+export function dealMetaStringFromInvoiceLine(
+  packingName?: string | null,
+  customName?: string | null
+): string | null {
+  const custom = (customName || "").trim();
+  if (custom.includes("DEAL_ID:")) return custom;
+  const pack = (packingName || "").trim();
+  if (pack.includes("DEAL_ID:")) return pack;
+  return null;
+}
+
+export function isDealInvoiceLine(
+  packingName?: string | null,
+  customName?: string | null
+): boolean {
+  return Boolean(dealMetaStringFromInvoiceLine(packingName, customName));
+}
+
+export function parseDealStockMetaFromInvoiceLine(
+  packingName?: string | null,
+  customName?: string | null
+): { dealId: string; dealName?: string; choices: Record<string, DealSlotChoice> } | null {
+  const raw = dealMetaStringFromInvoiceLine(packingName, customName);
+  return raw ? parseDealStockMeta(raw) : null;
+}
+
+/** Avoid varchar(255) on packing_name — full meta in custom_name. */
+export function splitDealMetaForInvoiceStorage(dealMeta: string): {
+  packing_name: string;
+  custom_name: string;
+} {
+  const trimmed = (dealMeta || "").trim();
+  const dealId = trimmed.match(/DEAL_ID:([^|]+)/)?.[1]?.trim() || "";
+  const packing_name = dealId ? `DEAL_ID:${dealId}` : trimmed.slice(0, 240);
+  return { packing_name, custom_name: trimmed };
 }
 
 export function parseDealStockMeta(
