@@ -10,31 +10,6 @@ import {
   resolvePlan,
 } from "@/lib/planMatrix";
 import { isSuperAdmin } from "@/lib/auth/roles";
-import {
-  buildPanelAccessMap,
-  panelForDashboardPath,
-  canUsePanel,
-  type PanelAccess,
-  type AccessLevel,
-} from "@/lib/auth/rbac";
-
-function deriveLegacyActionsFromPanels(
-  panelAccess: Record<string, PanelAccess>
-): Record<string, boolean> {
-  return {
-    edit_bill:
-      canUsePanel(panelAccess, "sales", "edit") ||
-      canUsePanel(panelAccess, "pos", "edit") ||
-      canUsePanel(panelAccess, "restaurant_pos", "edit") ||
-      canUsePanel(panelAccess, "restaurant_active_bills", "edit"),
-    delete_bill:
-      canUsePanel(panelAccess, "sales", "delete") ||
-      canUsePanel(panelAccess, "pos", "delete") ||
-      canUsePanel(panelAccess, "restaurant_orders", "delete"),
-    edit_account: canUsePanel(panelAccess, "accounts", "edit"),
-    delete_account: canUsePanel(panelAccess, "accounts", "delete"),
-  };
-}
 
 export type PanelKey =
   | "dashboard"
@@ -93,7 +68,6 @@ export type ResolvedAccess = {
   effectiveTier: string;
   plan: PlanFeatures;
   panels: Record<string, boolean>;
-  panelAccess: Record<string, PanelAccess>;
   actions: Record<string, boolean>;
   maxDiscountPercentage: number;
   hasEmi: boolean;
@@ -179,13 +153,11 @@ export function resolveAccess(input: ShopAccessInput): ResolvedAccess {
   const resolvedAllowNegativeStock = !!toggles.allow_negative_stock;
 
   if (superAdmin) {
-    const panelAccess = buildPanelAccessMap(undefined, { superAdmin: true });
     return {
       isSuperAdmin: true,
       effectiveTier,
       plan,
       panels: { ...SUPERADMIN_PANELS },
-      panelAccess,
       actions: { ...SUPERADMIN_ACTIONS },
       maxDiscountPercentage: 100,
       hasEmi: resolvedHasEmi,
@@ -212,22 +184,30 @@ export function resolveAccess(input: ShopAccessInput): ResolvedAccess {
   }
 
   const staffPanels = input.permissions?.panels || {};
-  const panelAccess = buildPanelAccessMap(
-    staffPanels as Record<string, boolean | PanelAccess>
-  );
-  const panels: Record<string, boolean> = {};
-  for (const [k, v] of Object.entries(panelAccess)) {
-    panels[k] = v.read;
+  const panels: Record<string, boolean> = {
+    ...DEFAULT_PANELS,
+  };
+  for (const [k, v] of Object.entries(staffPanels)) {
+    if (typeof v === "boolean") panels[k] = v;
   }
+  panels.backup = !!plan.allow_backup && staffPanels.backup !== false;
+  panels.staff =
+    (!!plan.allow_staff || !!plan.allow_payroll) && staffPanels.staff !== false;
+  panels.accounts = !!plan.allow_accounts && staffPanels.accounts !== false;
+  panels.expenses = !!plan.allow_expenses && staffPanels.expenses !== false;
+  panels.reports = !!plan.allow_reports && staffPanels.reports !== false;
 
-  const actions = deriveLegacyActionsFromPanels(panelAccess);
+  const actions: Record<string, boolean> = { ...DEFAULT_ACTIONS };
+  const staffActions = input.permissions?.actions || {};
+  for (const [k, v] of Object.entries(staffActions)) {
+    if (typeof v === "boolean") actions[k] = v;
+  }
 
   return {
     isSuperAdmin: false,
     effectiveTier,
     plan,
     panels,
-    panelAccess,
     actions,
     maxDiscountPercentage: input.permissions?.max_discount_percentage ?? 100,
     hasEmi: resolvedHasEmi && (effectiveTier !== "free" && !!plan.allow_emi),
@@ -255,16 +235,7 @@ export function resolveAccess(input: ShopAccessInput): ResolvedAccess {
 
 export function canAccessPanel(access: ResolvedAccess, panel: string): boolean {
   if (access.isSuperAdmin) return true;
-  return canUsePanel(access.panelAccess, panel, "read");
-}
-
-export function canAccessPanelLevel(
-  access: ResolvedAccess,
-  panel: string,
-  level: AccessLevel
-): boolean {
-  if (access.isSuperAdmin) return true;
-  return canUsePanel(access.panelAccess, panel, level);
+  return access.panels[panel] === true;
 }
 
 export function canPerformAction(access: ResolvedAccess, action: string): boolean {
@@ -275,7 +246,16 @@ export function canPerformAction(access: ResolvedAccess, action: string): boolea
 export function canAccessPath(access: ResolvedAccess, path: string): boolean {
   if (access.isSuperAdmin) return true;
   if (!isPathAllowedForPlan(path, access.plan)) return false;
-  const panel = panelForDashboardPath(path.split("?")[0] || path);
-  if (panel && !canAccessPanel(access, panel)) return false;
+  // Map common paths to panels
+  if (path.startsWith("/dashboard/pos") && !canAccessPanel(access, "pos")) return false;
+  if (path.startsWith("/dashboard/sales") && !canAccessPanel(access, "sales")) return false;
+  if (path.startsWith("/dashboard/purchase") && !canAccessPanel(access, "purchase")) return false;
+  if (path.startsWith("/dashboard/products") && !canAccessPanel(access, "products")) return false;
+  if (path.startsWith("/dashboard/khata") && !canAccessPanel(access, "khata")) return false;
+  if (path.startsWith("/dashboard/accounts") && !canAccessPanel(access, "accounts")) return false;
+  if (path.startsWith("/dashboard/expenses") && !canAccessPanel(access, "expenses")) return false;
+  if (path.startsWith("/dashboard/reports") && !canAccessPanel(access, "reports")) return false;
+  if (path.startsWith("/dashboard/staff") && !canAccessPanel(access, "staff")) return false;
+  if (path.startsWith("/dashboard/backup") && !canAccessPanel(access, "backup")) return false;
   return true;
 }

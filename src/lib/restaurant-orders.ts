@@ -6,18 +6,13 @@ import {
   computeInvoiceIngredientCost,
   computeLineUnitCogsMap,
   deductStockForInvoiceLines,
-  enrichInvoiceCostLinesWithSizeNames,
   invoiceLineCostKey,
   isRestaurantInvoiceCostFrozen,
   restoreStockForInvoiceLines,
   roundMoney,
-  validateKitchenStockForInvoiceLines,
   type InvoiceLineForCost,
 } from "@/lib/restaurant-recipe-cost";
 import { isSupabaseMissingColumnError } from "@/lib/restaurant-ops";
-import { dispatchFullBillKitchenTicket } from "@/lib/restaurant-kitchen";
-import { isFlame9Brand } from "@/lib/deployment/flame9-brand";
-import { ensureRestaurantWarehouses } from "@/lib/warehouse/ingredient-warehouse";
 
 /** Matches src/views/fast_food_order_view.py order lifecycle */
 export type RestaurantOrderStatus =
@@ -68,73 +63,6 @@ export const ACTIVE_ORDER_STATUSES: RestaurantOrderStatus[] = [
   "bill_printed",
 ];
 
-const ORDER_STATUS_RANK: Record<RestaurantOrderStatus, number> = {
-  cancelled: -1,
-  pending: 0,
-  preparing: 1,
-  ready: 2,
-  delivered: 3,
-  bill_printed: 4,
-  settled: 5,
-};
-
-function assertManualRestaurantStatusChange(
-  current: RestaurantOrderStatus | null,
-  next: RestaurantOrderStatus
-): void {
-  if (next === "settled" || next === "cancelled") {
-    throw new Error("Use Settle or Cancel for this action.");
-  }
-  const toRank = ORDER_STATUS_RANK[next] ?? 0;
-  if (current === "ready" && toRank < ORDER_STATUS_RANK.ready) {
-    throw new Error("Cannot move an order back before Ready once it is ready.");
-  }
-  if (
-    (current === "delivered" || current === "bill_printed") &&
-    toRank < ORDER_STATUS_RANK.delivered
-  ) {
-    throw new Error("Cannot revert status after the guest bill stage.");
-  }
-}
-
-async function ensureKitchenTicketForSettlement(
-  supabase: SupabaseClient,
-  params: {
-    shopId: string;
-    invoiceId: string;
-    tableId: string | null;
-    waiterId: string | null;
-    items: {
-      product_id: string;
-      quantity: number;
-    }[];
-  }
-): Promise<void> {
-  const { data: kitchenTickets } = await supabase
-    .from("kitchen_orders")
-    .select("id")
-    .eq("invoice_id", params.invoiceId)
-    .not("status", "eq", "voided");
-
-  if (kitchenTickets?.length) return;
-  if (!params.items.length) return;
-
-  try {
-    await dispatchFullBillKitchenTicket(supabase, {
-      shopId: params.shopId,
-      invoiceId: params.invoiceId,
-      tableId: params.tableId,
-      waiterId: params.waiterId,
-    });
-  } catch (err) {
-    /** Billing desk settle must not fail if KOT queue is empty / schema mismatch. */
-    console.warn(
-      "[settle] kitchen ticket skipped:",
-      err instanceof Error ? err.message : err
-    );
-  }
-}
-
 export const ORDER_STATUS_FLOW: RestaurantOrderStatus[] = [
   "pending",
   "preparing",
@@ -160,17 +88,8 @@ export function canPrintGuestBill(status: RestaurantOrderStatus | null | undefin
   return ["pending", "preparing", "ready", "delivered"].includes(status);
 }
 
-/** Billing desk may settle any active draft order (no guest-bill-print prerequisite). */
 export function canSettleOrder(status: RestaurantOrderStatus | null | undefined): boolean {
-  if (status === "cancelled" || status === "settled") return false;
-  if (!status) return true;
-  return (
-    status === "pending" ||
-    status === "preparing" ||
-    status === "ready" ||
-    status === "delivered" ||
-    status === "bill_printed"
-  );
+  return status === "ready" || status === "delivered" || status === "bill_printed";
 }
 
 /** After guest bill is printed, item/qty edits belong on Restaurant Billing Desk (version history). */
@@ -305,147 +224,6 @@ export async function syncKitchenOrdersForRestaurantStatus(
   if (error) throw error;
 }
 
-/** PostgREST-safe invoice line insert (legacy DBs may lack optional columns). */
-export async function insertInvoiceItemsResilient(
-  supabase: SupabaseClient,
-  rows: Record<string, unknown>[]
-): Promise<void> {
-  if (!rows.length) return;
-  let body: Record<string, unknown>[] = rows.map((r) => ({ ...r }));
-  const optionalCols = [
-    "purchase_price",
-    "menu_size_id",
-    "packing_name",
-    "custom_name",
-    "subtotal",
-  ] as const;
-
-  const maxPasses = optionalCols.length + 3;
-  for (let pass = 0; pass <= maxPasses; pass++) {
-    const { error } = await supabase.from("invoice_items").insert(body);
-    if (!error) return;
-    const errMsg = error.message || "";
-    if (/too long|22001|value too long/i.test(errMsg)) {
-      let changed = false;
-      body = body.map((row) => {
-        const pack = String(row.packing_name || "");
-        const custom = String(row.custom_name || "");
-        if (pack.includes("DEAL_ID:") || custom.includes("DEAL_ID:")) {
-          const full = custom.includes("DEAL_ID:") ? custom : pack;
-          const dealId = full.match(/DEAL_ID:([^|]+)/)?.[1]?.trim() || "";
-          changed = true;
-          return {
-            ...row,
-            packing_name: dealId ? `DEAL_ID:${dealId}` : pack.slice(0, 240),
-            custom_name: full,
-          };
-        }
-        if (pack.length > 240) {
-          changed = true;
-          return { ...row, packing_name: pack.slice(0, 240) };
-        }
-        return row;
-      });
-      if (changed) continue;
-    }
-    const missing = optionalCols.find((col) =>
-      isSupabaseMissingColumnError(errMsg, col)
-    );
-    if (!missing) throw error;
-    body = body.map((row) => {
-      const next = { ...row };
-      delete next[missing];
-      return next;
-    });
-  }
-  throw new Error("Failed to save invoice lines");
-}
-
-const DRAFT_INVOICE_OPTIONAL_COLUMNS = [
-  "register_session_id",
-  "rider_id",
-  "waiter_id",
-  "delivery_fee",
-  "additional_charges",
-  "special_instructions",
-  "customer_address",
-  "customer_phone",
-  "customer_name",
-  "discount_percentage",
-  "tax_rate",
-  "restaurant_order_status",
-  "order_number",
-  "service_type",
-  "table_id",
-] as const;
-
-export async function insertRestaurantDraftInvoiceResilient(
-  supabase: SupabaseClient,
-  payload: Record<string, unknown>
-): Promise<{ id: string }> {
-  let body: Record<string, unknown> = { ...payload, status: payload.status ?? "draft" };
-
-  for (let pass = 0; pass <= DRAFT_INVOICE_OPTIONAL_COLUMNS.length + 1; pass++) {
-    const { data, error } = await supabase
-      .from("invoices")
-      .insert(body)
-      .select("id")
-      .single();
-    if (!error && data?.id) return { id: String(data.id) };
-
-    const errMsg = error?.message || "Failed to create draft invoice";
-    if (
-      body.register_session_id &&
-      /register_sessions|foreign key.*register/i.test(errMsg)
-    ) {
-      body = { ...body, register_session_id: null };
-      continue;
-    }
-    const missing = DRAFT_INVOICE_OPTIONAL_COLUMNS.find((col) =>
-      isSupabaseMissingColumnError(errMsg, col)
-    );
-    if (missing) {
-      const next = { ...body };
-      delete next[missing];
-      body = next;
-      continue;
-    }
-    throw new Error(errMsg);
-  }
-  throw new Error("Failed to create draft invoice");
-}
-
-async function replaceInvoiceItemsForSettlement(
-  supabase: SupabaseClient,
-  invoiceId: string,
-  items: SettleRestaurantOrderInput["items"],
-  lineCogsMap?: Record<string, number | null>
-): Promise<void> {
-  await supabase.from("invoice_items").delete().eq("invoice_id", invoiceId);
-  if (!items.length) return;
-
-  const rows = items.map((item) => {
-    const costKey = invoiceLineCostKey({
-      product_id: item.product_id,
-      quantity: item.quantity,
-      menu_size_id: item.menu_size_id,
-      packing_name: item.packing_name || item.menu_size_name,
-    });
-    const unitCogs = lineCogsMap?.[costKey] ?? null;
-    return {
-      invoice_id: invoiceId,
-      product_id: item.product_id,
-      quantity: item.quantity,
-      unit_price: item.unit_price,
-      subtotal: item.unit_price * item.quantity,
-      packing_name: item.packing_name || item.menu_size_name || null,
-      menu_size_id: item.menu_size_id || null,
-      ...(unitCogs != null ? { purchase_price: unitCogs } : {}),
-    };
-  });
-  await insertInvoiceItemsResilient(supabase, rows);
-}
-
 export async function syncRestaurantOrderStatus(
   supabase: SupabaseClient,
   invoiceId: string
@@ -503,56 +281,11 @@ export async function updateOrderStatus(
   invoiceId: string,
   newStatus: RestaurantOrderStatus
 ): Promise<void> {
-  const { data: invoice, error: invErr } = await supabase
-    .from("invoices")
-    .select("restaurant_order_status, status, shop_id, table_id, waiter_id")
-    .eq("id", invoiceId)
-    .maybeSingle();
-  if (invErr) throw invErr;
-  if (!invoice) throw new Error("Order not found.");
-  if (invoice.status !== "draft") {
-    throw new Error("Only open (unpaid) orders can change kitchen status.");
-  }
-
-  const current = normalizeOrderStatus(invoice.restaurant_order_status);
-  if (current === "settled" || current === "cancelled") {
-    throw new Error("This order is already closed.");
-  }
-
-  assertManualRestaurantStatusChange(current, newStatus);
-
-  const kitchenMapped = restaurantStatusToKitchenStatus(newStatus);
-  const { data: kots } = await supabase
-    .from("kitchen_orders")
-    .select("id")
-    .eq("invoice_id", invoiceId)
-    .not("status", "eq", "voided");
-
-  const needsKitchenTicket = kitchenMapped !== null && newStatus !== "pending";
-  if (needsKitchenTicket && (!kots || kots.length === 0)) {
-    const { data: items } = await supabase
-      .from("invoice_items")
-      .select("product_id, quantity")
-      .eq("invoice_id", invoiceId);
-    if (!items?.length) {
-      throw new Error("Add items to the bill before changing kitchen status.");
-    }
-    await dispatchFullBillKitchenTicket(supabase, {
-      shopId: invoice.shop_id,
-      invoiceId,
-      tableId: invoice.table_id,
-      waiterId: invoice.waiter_id,
-    });
-  }
-
   await supabase
     .from("invoices")
     .update({ restaurant_order_status: newStatus })
     .eq("id", invoiceId);
-
-  if (kitchenMapped) {
-    await syncKitchenOrdersForRestaurantStatus(supabase, invoiceId, newStatus);
-  }
+  await syncKitchenOrdersForRestaurantStatus(supabase, invoiceId, newStatus);
 }
 
 export async function startOrderPreparation(
@@ -573,34 +306,33 @@ export function invoiceLinesForCost(
     menu_size_id?: string | null;
     menu_size_name?: string | null;
     packing_name?: string | null;
-    custom_name?: string | null;
   }[]
 ): InvoiceLineForCost[] {
-  return items.map((item) => {
-    const custom = (item.custom_name || "").trim();
-    const pack = (item.packing_name || "").trim();
-    const dealMeta =
-      custom.includes("DEAL_ID:") ? custom : pack.includes("DEAL_ID:") ? pack : pack;
-    return {
-      product_id: item.product_id,
-      quantity: item.quantity,
-      menu_size_id: item.menu_size_id,
-      menu_size_name: item.menu_size_name,
-      packing_name: dealMeta,
-    };
-  });
+  return items.map((item) => ({
+    product_id: item.product_id,
+    quantity: item.quantity,
+    menu_size_id: item.menu_size_id,
+    menu_size_name: item.menu_size_name,
+    packing_name: item.packing_name,
+  }));
 }
 
-/** Draft/KOT/edit: refresh estimated recipe COGS only — never moves kitchen stock. */
+export type ApplyRestaurantCostOpts = {
+  /** Ingredient stock is reduced only when the bill is settled (payment). */
+  deductStock?: boolean;
+};
+
+/** Store estimated recipe COGS on the draft invoice; stock moves only on settle unless deductStock. */
 export async function applyRestaurantOrderCostAndStock(
   supabase: SupabaseClient,
   invoiceId: string,
   lines: InvoiceLineForCost[],
-  netTotal: number
+  netTotal: number,
+  opts?: ApplyRestaurantCostOpts
 ): Promise<{ cost: number; profit: number }> {
   const { data: invMeta } = await supabase
     .from("invoices")
-    .select("status, restaurant_order_status, cost_amount, total_amount, shop_id")
+    .select("status, restaurant_order_status, cost_amount, total_amount")
     .eq("id", invoiceId)
     .maybeSingle();
 
@@ -612,10 +344,16 @@ export async function applyRestaurantOrderCostAndStock(
 
   const cost = await computeInvoiceIngredientCost(supabase, lines);
   const profit = roundMoney(netTotal - cost);
+  const deductStock = opts?.deductStock === true;
+
+  if (deductStock) {
+    await deductStockForInvoiceLines(supabase, lines);
+  }
 
   const payload: Record<string, unknown> = {
     cost_amount: cost,
     profit_amount: profit,
+    ...(deductStock ? { stock_deducted: true } : {}),
   };
   const { error } = await supabase.from("invoices").update(payload).eq("id", invoiceId);
   if (error && isSupabaseMissingColumnError(error.message, "stock_deducted")) {
@@ -657,87 +395,6 @@ export async function markOrderSettled(
   await syncKitchenOrdersForRestaurantStatus(supabase, invoiceId, "settled");
 }
 
-const INVOICE_PATCH_OPTIONAL_COLUMNS = [
-  "stock_deducted",
-  "profit_amount",
-  "cost_amount",
-  "waiter_id",
-  "rider_id",
-  "account_id",
-  "register_session_id",
-  "payment_mode",
-  "restaurant_order_status",
-] as const;
-
-async function updateInvoiceResilient(
-  supabase: SupabaseClient,
-  invoiceId: string,
-  payload: Record<string, unknown>
-): Promise<void> {
-  const body: Record<string, unknown> = { ...payload };
-  for (let pass = 0; pass <= INVOICE_PATCH_OPTIONAL_COLUMNS.length; pass++) {
-    const { error } = await supabase.from("invoices").update(body).eq("id", invoiceId);
-    if (!error) return;
-    const missing = INVOICE_PATCH_OPTIONAL_COLUMNS.find((col) =>
-      isSupabaseMissingColumnError(error.message, col)
-    );
-    if (!missing) throw error;
-    delete body[missing];
-  }
-}
-
-export type SettleRestaurantOrderStockFollowUp = {
-  costLines: InvoiceLineForCost[];
-  linesToRestore: InvoiceLineForCost[];
-  allowNegativeStock: boolean;
-};
-
-export type SettleRestaurantOrderResult = {
-  stockFollowUp?: SettleRestaurantOrderStockFollowUp;
-};
-
-/** Kitchen stock moves only on settle — run after payment when UI uses deferKitchenStock. */
-export async function applyRestaurantSettlementStock(
-  supabase: SupabaseClient,
-  shopId: string,
-  invoiceId: string,
-  followUp: SettleRestaurantOrderStockFollowUp
-): Promise<void> {
-  const costLines = await enrichInvoiceCostLinesWithSizeNames(
-    supabase,
-    followUp.costLines
-  );
-  const kitchenStockOpts = {
-    kitchenOnly: true as const,
-    shopId,
-    recipeOnly: true,
-    settleFallbackNoRecipe: true,
-    allowNegative: followUp.allowNegativeStock,
-  };
-
-  await ensureRestaurantWarehouses(supabase, shopId);
-  await validateKitchenStockForInvoiceLines(supabase, shopId, costLines, {
-    allowNegative: followUp.allowNegativeStock,
-    recipeOnly: true,
-    settleFallbackNoRecipe: true,
-  });
-
-  if (followUp.linesToRestore.length) {
-    const restoreLines = await enrichInvoiceCostLinesWithSizeNames(
-      supabase,
-      followUp.linesToRestore
-    );
-    await restoreStockForInvoiceLines(supabase, restoreLines, kitchenStockOpts);
-  }
-  await deductStockForInvoiceLines(supabase, costLines, kitchenStockOpts);
-
-  try {
-    await updateInvoiceResilient(supabase, invoiceId, { stock_deducted: true });
-  } catch {
-    /* legacy schema without stock_deducted */
-  }
-}
-
 export type SettleRestaurantOrderInput = {
   shopId: string;
   invoiceId: string;
@@ -763,17 +420,11 @@ export type SettleRestaurantOrderInput = {
   tableId?: string | null;
 };
 
-export type SettleRestaurantOrderOptions = {
-  /** Payment closes first; kitchen stock runs in a POS background task. */
-  deferKitchenStock?: boolean;
-};
-
 /** Finalize payment - like src FastFoodOrderHistory.mark_order_paid */
 export async function settleRestaurantOrder(
   supabase: SupabaseClient,
-  input: SettleRestaurantOrderInput,
-  options?: SettleRestaurantOrderOptions
-): Promise<SettleRestaurantOrderResult> {
+  input: SettleRestaurantOrderInput
+): Promise<void> {
   // Phase 3 policy (RST-05): restaurant settle is online-only (no silent offline queue)
   if (typeof navigator !== "undefined" && !navigator.onLine && !usesLocalDatabase()) {
     throw new Error(
@@ -821,139 +472,112 @@ export async function settleRestaurantOrder(
   }
   const orderStatus = normalizeOrderStatus(invoiceRow.restaurant_order_status);
   if (!canSettleOrder(orderStatus)) {
-    throw new Error("This order cannot be settled.");
+    throw new Error(
+      "Restaurant flow: send KOT, wait until kitchen marks ready (or print guest bill), then settle."
+    );
+  }
+
+  const { data: kitchenTickets } = await supabase
+    .from("kitchen_orders")
+    .select("id")
+    .eq("invoice_id", invoiceId)
+    .not("status", "eq", "voided");
+
+  if (!kitchenTickets?.length) {
+    throw new Error("No kitchen ticket for this order. Send KOT before settlement.");
   }
 
   const paidAmt = paymentMode === "credit" ? receivedAmount : netTotal;
   const remainingDue = Math.max(0, netTotal - paidAmt);
 
-  let costLines: InvoiceLineForCost[] = items.map((item) => ({
+  const costLines: InvoiceLineForCost[] = items.map((item) => ({
     product_id: item.product_id,
     quantity: item.quantity,
     menu_size_id: item.menu_size_id,
     menu_size_name: item.menu_size_name,
     packing_name: item.packing_name,
   }));
-  costLines = await enrichInvoiceCostLinesWithSizeNames(supabase, costLines);
+  const ingredientCost = await computeInvoiceIngredientCost(supabase, costLines);
+  const profitAmount = roundMoney(Math.max(0, netTotal - ingredientCost));
+  const lineCogsMap = await computeLineUnitCogsMap(supabase, costLines);
 
-  const { data: shopRow } = await supabase
-    .from("shops")
-    .select("allow_negative_stock")
-    .eq("id", shopId)
-    .maybeSingle();
-  const allowNegativeStock =
-    !!shopRow?.allow_negative_stock || isFlame9Brand();
-  const kitchenStockOpts = {
-    kitchenOnly: true as const,
-    shopId,
-    recipeOnly: true,
-    settleFallbackNoRecipe: true,
-    allowNegative: allowNegativeStock,
-  };
-
-  /** Kitchen deduct/restore only here (settle). Edits and Send KOT never touch stock. */
   let linesToRestore: InvoiceLineForCost[] = [];
   if (invoiceRow.stock_deducted) {
     const { data: prevItems } = await supabase
       .from("invoice_items")
       .select("product_id, quantity, packing_name, menu_size_id")
       .eq("invoice_id", invoiceId);
-    linesToRestore = await enrichInvoiceCostLinesWithSizeNames(
-      supabase,
-      invoiceLinesForCost(
-        (prevItems || []).map((it: any) => ({
-          product_id: it.product_id,
-          quantity: Number(it.quantity),
-          packing_name: it.packing_name,
-          menu_size_id: it.menu_size_id,
-        }))
-      )
+    linesToRestore = invoiceLinesForCost(
+      (prevItems || []).map((it: any) => ({
+        product_id: it.product_id,
+        quantity: Number(it.quantity),
+        packing_name: it.packing_name,
+        menu_size_id: it.menu_size_id,
+      }))
     );
   }
 
-  /** Sync checkout lines to DB before KOT + costing (billing desk may not have saved edits). */
-  await replaceInvoiceItemsForSettlement(supabase, invoiceId, items);
-
-  await ensureKitchenTicketForSettlement(supabase, {
-    shopId,
-    invoiceId,
-    tableId: tableId ?? null,
-    waiterId: waiterId ?? null,
-    items: items.map((item) => ({
-      product_id: item.product_id,
-      quantity: item.quantity,
-    })),
-  });
-
-  if (!options?.deferKitchenStock) {
-    await ensureRestaurantWarehouses(supabase, shopId);
-    await validateKitchenStockForInvoiceLines(supabase, shopId, costLines, {
-      allowNegative: allowNegativeStock,
-      recipeOnly: true,
-      settleFallbackNoRecipe: true,
+  await supabase.from("invoice_items").delete().eq("invoice_id", invoiceId);
+  if (items.length > 0) {
+    const rows = items.map((item) => {
+      const costKey = invoiceLineCostKey({
+        product_id: item.product_id,
+        quantity: item.quantity,
+        menu_size_id: item.menu_size_id,
+        packing_name: item.packing_name || item.menu_size_name,
+      });
+      const unitCogs = lineCogsMap[costKey] ?? null;
+      return {
+        invoice_id: invoiceId,
+        product_id: item.product_id,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        subtotal: item.unit_price * item.quantity,
+        packing_name: item.packing_name || item.menu_size_name || null,
+        menu_size_id: item.menu_size_id || null,
+        ...(unitCogs != null ? { purchase_price: unitCogs } : {}),
+      };
     });
-  }
-
-  const ingredientCost = await computeInvoiceIngredientCost(supabase, costLines);
-  const profitAmount = roundMoney(Math.max(0, netTotal - ingredientCost));
-  const lineCogsMap = await computeLineUnitCogsMap(supabase, costLines);
-
-  await replaceInvoiceItemsForSettlement(
-    supabase,
-    invoiceId,
-    items,
-    lineCogsMap
-  );
-
-  await updateInvoiceResilient(supabase, invoiceId, {
-    party_id: partyId,
-    total_amount: netTotal,
-    discount,
-    tax_rate: taxRate,
-    tax_amount: taxAmount,
-    cost_amount: ingredientCost,
-    profit_amount: profitAmount,
-    status: paymentMode === "credit" ? (receivedAmount > 0 ? "partial" : "unpaid") : "paid",
-    paid_amount: paidAmt,
-    payment_mode: paymentMode,
-    register_session_id: registerSessionId,
-    account_id: paymentMode !== "credit" ? accountId : null,
-    waiter_id: waiterId || null,
-    rider_id: riderId || null,
-    restaurant_order_status: "settled",
-    stock_deducted: false,
-  });
-
-  if (!options?.deferKitchenStock) {
-    if (linesToRestore.length) {
-      await restoreStockForInvoiceLines(supabase, linesToRestore, kitchenStockOpts);
-    }
-    try {
-      await deductStockForInvoiceLines(supabase, costLines, kitchenStockOpts);
-      try {
-        await updateInvoiceResilient(supabase, invoiceId, { stock_deducted: true });
-      } catch {
-        /* legacy schema */
-      }
-    } catch (stockErr) {
-      const msg =
-        stockErr instanceof Error
-          ? stockErr.message
-          : "Kitchen stock update failed after payment.";
-      throw new Error(
-        `Payment saved but kitchen stock failed: ${msg} Open Warehouse or retry from support.`
+    const { error: lineErr } = await supabase.from("invoice_items").insert(rows);
+    if (lineErr?.message?.includes("purchase_price")) {
+      await supabase.from("invoice_items").insert(
+        rows.map(({ purchase_price: _p, ...rest }) => rest)
       );
+    } else if (lineErr) {
+      throw lineErr;
     }
   }
 
-  try {
-    await syncKitchenOrdersForRestaurantStatus(supabase, invoiceId, "settled");
-  } catch (syncErr) {
-    console.warn(
-      "[settle] kitchen status sync:",
-      syncErr instanceof Error ? syncErr.message : syncErr
-    );
+  const { error: invErr } = await supabase
+    .from("invoices")
+    .update({
+      party_id: partyId,
+      total_amount: netTotal,
+      discount,
+      tax_rate: taxRate,
+      tax_amount: taxAmount,
+      cost_amount: ingredientCost,
+      profit_amount: profitAmount,
+      status: paymentMode === "credit" ? (receivedAmount > 0 ? "partial" : "unpaid") : "paid",
+      paid_amount: paidAmt,
+      payment_mode: paymentMode,
+      register_session_id: registerSessionId,
+      account_id: paymentMode !== "credit" ? accountId : null,
+      waiter_id: waiterId || null,
+      rider_id: riderId || null,
+      restaurant_order_status: "settled",
+      stock_deducted: true,
+    })
+    .eq("id", invoiceId);
+
+  if (invErr) throw invErr;
+
+  await syncKitchenOrdersForRestaurantStatus(supabase, invoiceId, "settled");
+
+  if (linesToRestore.length) {
+    await restoreStockForInvoiceLines(supabase, linesToRestore);
   }
+  await deductStockForInvoiceLines(supabase, costLines);
 
   if ((paymentMode !== "credit" || paidAmt > 0) && accountId) {
     const { data: acc } = await supabase
@@ -969,7 +593,7 @@ export async function settleRestaurantOrder(
         .eq("id", accountId);
     }
 
-    const { error: acctTxErr } = await supabase.from("account_transactions").insert({
+    await supabase.from("account_transactions").insert({
       shop_id: shopId,
       account_id: accountId,
       type: "deposit",
@@ -978,28 +602,21 @@ export async function settleRestaurantOrder(
       ref_id: invoiceId,
       remarks: `Restaurant Order Settlement #${invoiceId.slice(0, 8).toUpperCase()}`,
     });
-    if (acctTxErr && !acctTxErr.message?.toLowerCase().includes("does not exist")) {
-      console.warn("[settle] account_transactions:", acctTxErr.message);
-    }
   }
 
   if (paymentMode === "credit" && remainingDue > 0 && partyId) {
-    const { error: balErr } = await supabase.rpc("increment_party_balance", {
+    await supabase.rpc("increment_party_balance", {
       p_id: partyId,
       amount: remainingDue,
     });
-    if (balErr) throw balErr;
 
-    const { error: crErr } = await supabase.from("credit_transactions").insert({
+    await supabase.from("credit_transactions").insert({
       shop_id: shopId,
       customer_id: partyId,
       amount: remainingDue,
       transaction_type: "charge",
       remarks: `Credit sale - Restaurant Order #${invoiceId.slice(0, 8).toUpperCase()}`,
     });
-    if (crErr && !crErr.message?.toLowerCase().includes("does not exist")) {
-      console.warn("[settle] credit_transactions:", crErr.message);
-    }
   }
 
   if (tableId) {
@@ -1008,17 +625,6 @@ export async function settleRestaurantOrder(
       .update({ active_invoice_id: null, status: "cleaning" })
       .eq("id", tableId);
   }
-
-  if (options?.deferKitchenStock) {
-    return {
-      stockFollowUp: {
-        costLines,
-        linesToRestore,
-        allowNegativeStock,
-      },
-    };
-  }
-  return {};
 }
 
 export async function cancelRestaurantOrder(
@@ -1029,7 +635,7 @@ export async function cancelRestaurantOrder(
   const { data: inv } = await supabase
     .from("invoices")
     .select(
-      "status, restaurant_order_status, stock_deducted, cost_amount, table_id, total_amount, shop_id"
+      "status, restaurant_order_status, stock_deducted, cost_amount, table_id, total_amount"
     )
     .eq("id", invoiceId)
     .maybeSingle();
@@ -1058,11 +664,7 @@ export async function cancelRestaurantOrder(
 
   if (gate.phase === "before_prep") {
     if (inv.stock_deducted) {
-      const sid = String(inv.shop_id ?? "").trim();
-      await restoreStockForInvoiceLines(supabase, lines, {
-        kitchenOnly: Boolean(sid),
-        shopId: sid || undefined,
-      });
+      await restoreStockForInvoiceLines(supabase, lines);
     }
   }
 
