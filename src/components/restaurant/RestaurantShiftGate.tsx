@@ -24,6 +24,10 @@ export function RestaurantShiftGate({
   desk: Desk;
   language?: "en" | "ur";
 }) {
+  if (!RESTAURANT_SHIFT_SYSTEM_ENABLED) {
+    return <>{children}</>;
+  }
+
   const isEn = language === "en";
   const router = useRouter();
   const { session, sessionId, loading } = useRestaurantShift();
@@ -93,6 +97,7 @@ export function requireOpenRestaurantShift(
   sessionId: string | null,
   isEn: boolean
 ): boolean {
+  if (!RESTAURANT_SHIFT_SYSTEM_ENABLED) return true;
   if (sessionId) return true;
   toast.error(restaurantShiftRequiredMessage(isEn));
   return false;

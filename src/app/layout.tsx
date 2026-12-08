@@ -1,4 +1,3 @@
-import { AccountsAiAgentWidget } from "@/components/ai/AccountsAiAgentWidget";
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { buildSafeFont } from "@/lib/fonts/build-safe-font";
@@ -169,7 +168,6 @@ export default function RootLayout({
           <RegisterSW />
           {children}
           <Toaster position="top-center" />
-          <AccountsAiAgentWidget />
         </LanguageProvider>
       </body>
     </html>

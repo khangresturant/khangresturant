@@ -1,7 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { formatAppError } from "@/lib/errors/format-app-error";
 
-/** When false, POS/billing work without open shift; shift UI is hidden. */
+/**
+ * Restaurant shift / register-session feature — disabled for this deployment.
+ * POS, billing, and transfers work without opening a shift; shift tab and bar stay off.
+ */
 export const RESTAURANT_SHIFT_SYSTEM_ENABLED = false;
 
 export const RESTAURANT_SHIFT_SESSION_TYPE = "RESTAURANT_SHIFT";

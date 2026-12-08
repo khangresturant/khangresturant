@@ -134,6 +134,7 @@ export type SearchQuickAddState = {
 /** Small popup for search pick: size (arrows) → qty → Enter add. */
 export function RestaurantPosSearchQuickAdd({
   state,
+  searchInputRef,
   onSizeIndexChange,
   onConfirmSize,
   onPickSizeAtIndex,
@@ -143,6 +144,8 @@ export function RestaurantPosSearchQuickAdd({
   language,
 }: {
   state: SearchQuickAddState;
+  /** When focus stays in POS search bar, parent handles ↑↓/Enter for size step. */
+  searchInputRef?: React.RefObject<HTMLInputElement | null>;
   onSizeIndexChange: (index: number) => void;
   onConfirmSize: () => void;
   onPickSizeAtIndex: (index: number) => void;
@@ -166,6 +169,13 @@ export function RestaurantPosSearchQuickAdd({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!showSizePicker) return;
+      const active = document.activeElement;
+      if (
+        searchInputRef?.current &&
+        active === searchInputRef.current
+      ) {
+        return;
+      }
       if (e.key === "ArrowDown") {
         e.preventDefault();
         onSizeIndexChange(Math.min(variations.length - 1, state.sizeIndex + 1));
@@ -189,6 +199,7 @@ export function RestaurantPosSearchQuickAdd({
     onConfirmSize,
     onCancel,
     onSizeIndexChange,
+    searchInputRef,
   ]);
 
   useEffect(() => {

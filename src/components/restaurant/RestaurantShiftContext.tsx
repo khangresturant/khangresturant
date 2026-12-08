@@ -38,7 +38,7 @@ export function RestaurantShiftProvider({
   const { shopId } = useShop();
   const supabase = useMemo(() => createClient(), []);
   const [session, setSession] = useState<RegisterSessionRow | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(RESTAURANT_SHIFT_SYSTEM_ENABLED);
 
   const refresh = useCallback(async () => {
     if (!RESTAURANT_SHIFT_SYSTEM_ENABLED) {

@@ -10,7 +10,6 @@ import {
   ClipboardList,
   Tag,
   LayoutGrid,
-  Clock,
 } from "lucide-react";
 import { RestaurantShiftBar } from "@/components/restaurant/RestaurantShiftBar";
 import { useRestaurantShift } from "@/components/restaurant/RestaurantShiftContext";
@@ -97,14 +96,15 @@ const MODULES: {
     icon: <Tag size={13} />,
     match: (p) => p.startsWith("/dashboard/restaurant/deals"),
   },
-  {
-    id: "shift",
-    path: "/dashboard/restaurant/shift",
-    labelEn: "Shift",
-    labelUr: "شفٹ",
-    icon: <Clock size={13} />,
-    match: (p) => p.startsWith("/dashboard/restaurant/shift"),
-  },
+  // Shift module disabled — see RESTAURANT_SHIFT_SYSTEM_ENABLED
+  // {
+  //   id: "shift",
+  //   path: "/dashboard/restaurant/shift",
+  //   labelEn: "Shift",
+  //   labelUr: "شفٹ",
+  //   icon: <Clock size={13} />,
+  //   match: (p) => p.startsWith("/dashboard/restaurant/shift"),
+  // },
 ];
 
 interface RestaurantDeskModuleTabsProps {
@@ -121,8 +121,10 @@ export function RestaurantDeskModuleTabs({
   className,
 }: RestaurantDeskModuleTabsProps) {
   const pathname = usePathname() || "";
+  const shiftOn = RESTAURANT_SHIFT_SYSTEM_ENABLED;
   const { sessionId, loading: shiftLoading } = useRestaurantShift();
   const isEn = language === "en";
+  const modules = MODULES;
 
   return (
     <div className={cn("shrink-0 bg-zinc-950", className)}>
@@ -132,7 +134,7 @@ export function RestaurantDeskModuleTabs({
         )}
       >
       <div className="flex items-center gap-1 min-w-max">
-        {MODULES.map((mod) => {
+        {modules.map((mod) => {
           const active =
             mod.match(pathname) || (emphasize != null && mod.id === emphasize);
           const label = language === "ur" ? mod.labelUr : mod.labelEn;
@@ -143,6 +145,7 @@ export function RestaurantDeskModuleTabs({
               onClick={(e) => {
                 if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                 if (
+                  shiftOn &&
                   !shiftLoading &&
                   !sessionId &&
                   (mod.id === "pos" || mod.id === "billing")
@@ -169,7 +172,7 @@ export function RestaurantDeskModuleTabs({
         })}
       </div>
       </div>
-      <RestaurantShiftBar />
+      {shiftOn ? <RestaurantShiftBar /> : null}
     </div>
   );
 }

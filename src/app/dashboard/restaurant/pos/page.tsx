@@ -255,6 +255,7 @@ export default function RestaurantPOSPage() {
   const [inlineQtyByProduct, setInlineQtyByProduct] = useState<Record<string, string>>({});
   const [searchHighlightIndex, setSearchHighlightIndex] = useState(0);
   const [searchQuickAdd, setSearchQuickAdd] = useState<SearchQuickAddState | null>(null);
+  const searchQuickAddOpenedAtRef = useRef(0);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>("all");
   const [selectedTable, setSelectedTable] = useState<RestTable | null>(null);
   const [posMode, setPosMode] = useState<"dining" | "takeaway" | "delivery">("dining");
@@ -1603,6 +1604,30 @@ export default function RestaurantPOSPage() {
     focusMenuSearch();
   };
 
+  const finishSearchQuickAdd = () => {
+    if (!searchQuickAdd) return;
+    const hasSizes = (searchQuickAdd.sizes?.length ?? 0) > 0;
+    if (hasSizes && !searchQuickAdd.sizeConfirmed) {
+      toast.message(
+        language === "en"
+          ? "Confirm size first (↑↓ + Enter or click a size)."
+          : "پہلے سائز کنفرم کریں۔"
+      );
+      return;
+    }
+    const variations = variationOptionsForPos(
+      searchQuickAdd.product,
+      searchQuickAdd.sizes
+    );
+    const sel = variations[searchQuickAdd.sizeIndex] || variations[0];
+    commitPosMenuLine(
+      searchQuickAdd.product as DBProduct,
+      searchQuickAdd.sizes,
+      sel.name,
+      searchQuickAdd.qtyText || "1"
+    );
+  };
+
   const onMenuSizePick = (product: DBProduct, sizes: MenuSize[], sizeName: string) => {
     setQtyActiveProductId(product.id);
     setInlineSizeByProduct((prev) => ({ ...prev, [product.id]: sizeName }));
@@ -1675,6 +1700,9 @@ export default function RestaurantPOSPage() {
       loadingSizes: false,
       sizeConfirmed: !hasDbSizes,
     });
+    if (hasDbSizes) {
+      searchQuickAddOpenedAtRef.current = Date.now();
+    }
     focusMenuSearch();
   };
 
@@ -3291,11 +3319,97 @@ export default function RestaurantPOSPage() {
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (searchQuickAdd && !searchQuickAdd.loadingSizes) {
+                          const variations = variationOptionsForPos(
+                            searchQuickAdd.product,
+                            searchQuickAdd.sizes
+                          );
+                          const hasSizes = (searchQuickAdd.sizes?.length ?? 0) > 0;
+                          const showSizePicker =
+                            hasSizes && !searchQuickAdd.sizeConfirmed;
+
+                          if (showSizePicker && variations.length > 0) {
+                            if (e.key === "ArrowDown") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSearchQuickAdd((s) =>
+                                s
+                                  ? {
+                                      ...s,
+                                      sizeIndex: Math.min(
+                                        variations.length - 1,
+                                        s.sizeIndex + 1
+                                      ),
+                                    }
+                                  : s
+                              );
+                              return;
+                            }
+                            if (e.key === "ArrowUp") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSearchQuickAdd((s) =>
+                                s
+                                  ? {
+                                      ...s,
+                                      sizeIndex: Math.max(0, s.sizeIndex - 1),
+                                    }
+                                  : s
+                              );
+                              return;
+                            }
+                            if (e.key === "Enter") {
+                              if (
+                                Date.now() - searchQuickAddOpenedAtRef.current <
+                                320
+                              ) {
+                                return;
+                              }
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSearchQuickAdd((s) =>
+                                s
+                                  ? {
+                                      ...s,
+                                      step: "qty",
+                                      qtyText: "1",
+                                      sizeConfirmed: true,
+                                    }
+                                  : s
+                              );
+                              return;
+                            }
+                          } else if (searchQuickAdd.sizeConfirmed) {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              finishSearchQuickAdd();
+                              return;
+                            }
+                          }
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSearchQuickAdd(null);
+                            focusMenuSearch();
+                            return;
+                          }
+                          if (
+                            e.key === "ArrowDown" ||
+                            e.key === "ArrowUp" ||
+                            e.key === "Enter"
+                          ) {
+                            return;
+                          }
+                        }
+
                         const list = filteredProducts.slice(0, 15);
                         if (!list.length) return;
                         if (e.key === "ArrowDown") {
                           e.preventDefault();
-                          setSearchHighlightIndex((i) => Math.min(list.length - 1, i + 1));
+                          setSearchHighlightIndex((i) =>
+                            Math.min(list.length - 1, i + 1)
+                          );
                         } else if (e.key === "ArrowUp") {
                           e.preventDefault();
                           setSearchHighlightIndex((i) => Math.max(0, i - 1));
@@ -3369,6 +3483,7 @@ export default function RestaurantPOSPage() {
                     {searchQuickAdd && (
                       <RestaurantPosSearchQuickAdd
                         state={searchQuickAdd}
+                        searchInputRef={menuSearchInputRef}
                         language={language === "ur" ? "ur" : "en"}
                         onSizeIndexChange={(index) =>
                           setSearchQuickAdd((s) => (s ? { ...s, sizeIndex: index } : s))
@@ -3396,30 +3511,7 @@ export default function RestaurantPOSPage() {
                         onQtyChange={(qtyText) =>
                           setSearchQuickAdd((s) => (s ? { ...s, qtyText } : s))
                         }
-                        onQtyEnter={() => {
-                          if (!searchQuickAdd) return;
-                          const hasSizes = (searchQuickAdd.sizes?.length ?? 0) > 0;
-                          if (hasSizes && !searchQuickAdd.sizeConfirmed) {
-                            toast.message(
-                              language === "en"
-                                ? "Confirm size first (↑↓ + Enter or click a size)."
-                                : "پہلے سائز کنفرم کریں۔"
-                            );
-                            return;
-                          }
-                          const variations = variationOptionsForPos(
-                            searchQuickAdd.product,
-                            searchQuickAdd.sizes
-                          );
-                          const sel =
-                            variations[searchQuickAdd.sizeIndex] || variations[0];
-                          commitPosMenuLine(
-                            searchQuickAdd.product as DBProduct,
-                            searchQuickAdd.sizes,
-                            sel.name,
-                            searchQuickAdd.qtyText || "1"
-                          );
-                        }}
+                        onQtyEnter={finishSearchQuickAdd}
                         onCancel={() => {
                           setSearchQuickAdd(null);
                           focusMenuSearch();

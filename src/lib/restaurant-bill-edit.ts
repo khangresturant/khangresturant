@@ -514,6 +514,7 @@ export async function persistRestaurantDraftBillEdit(
     editedBy,
     nextOrderStatus: statusOverride,
     clearBillPrintedAt,
+    skipCogsRefresh,
   } = args;
 
   const { data: prevInv, error: loadErr } = await supabase
@@ -607,7 +608,6 @@ export async function persistRestaurantDraftBillEdit(
 
   if (invErr) throw invErr;
 
-  await applyRestaurantOrderCostAndStock(
   if (!skipCogsRefresh) {
     await applyRestaurantOrderCostAndStock(
       supabase,

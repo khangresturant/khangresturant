@@ -153,6 +153,7 @@ export default function RestaurantIngredientWarehousePage() {
   const kitchen = useMemo(() => findKitchenStore(warehouses), [warehouses]);
   const godownId = godown?.id ?? "";
   const kitchenId = kitchen?.id ?? "";
+  const showGodown = RESTAURANT_INGREDIENT_GODOWN_ENABLED;
 
   const productMap = useMemo(
     () => new Map(ingredients.map((p) => [p.id, p])),
@@ -220,12 +221,9 @@ export default function RestaurantIngredientWarehousePage() {
   }, [ingredients, godownId, kitchenId, stockRows, searchFilter]);
 
   const stockMatrix = useMemo(() => {
-  }, [ingredients, godownId, kitchenId, stockRows, searchFilter, showGodown]);
+    const rows = stockMatrixAll.filter((row) => {
       switch (locationFilter) {
         case "godown":
-          return row.godownQty > 0;
-        case "kitchen":
-          return row.kitchenQty > 0;
           return showGodown && row.godownQty > 0;
         case "kitchen":
           return row.kitchenQty > 0;
@@ -233,17 +231,21 @@ export default function RestaurantIngredientWarehousePage() {
           return showGodown
             ? row.godownQty > 0 || row.kitchenQty > 0
             : row.kitchenQty > 0;
+        case "low":
+          return row.isLow;
         default:
           return true;
       }
     });
     return rows.sort(
-      (a, b) => b.totalLocated - a.totalLocated || a.product.name.localeCompare(b.product.name)
+      (a, b) =>
+        b.totalLocated - a.totalLocated ||
+        a.product.name.localeCompare(b.product.name)
     );
-  }, [stockMatrixAll, locationFilter]);
+  }, [stockMatrixAll, locationFilter, showGodown]);
 
   const productOptions = useMemo(() => {
-  }, [stockMatrixAll, locationFilter, showGodown]);
+    const fromId =
       direction === "godown_to_kitchen" ? godownId : kitchenId;
     return ingredients
       .filter((p) => {
@@ -426,26 +428,6 @@ export default function RestaurantIngredientWarehousePage() {
       supabase.removeChannel(channel);
     };
   }, [shopId, supabase, loadData]);
-
-  const openTransfer = (
-    pid: string,
-    dir: WarehouseTransferDirection
-  ) => {
-    setProductId(pid);
-    setDirection(dir);
-    setQuantity(0);
-    setNotes("");
-    setDeskTab("transfer");
-  };
-
-  const openAdjust = (pid: string, bin: IngredientAdjustmentBin) => {
-    setProductId(pid);
-    setAdjustBin(bin);
-    setAdjustMode("in");
-    setAdjustQty(0);
-    setAdjustNote("");
-    setDeskTab("transfer");
-  };
 
   const handleAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -634,12 +616,12 @@ export default function RestaurantIngredientWarehousePage() {
             Ingredient Warehouse Desk
           </h1>
           <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-            Godown vs kitchen quantities with WAC cost. Filter by location; purchase can land
-            in godown or direct to kitchen.
-          </p>
             {showGodown
               ? "Godown vs kitchen quantities with WAC cost. Filter by location; purchase can land in godown or direct to kitchen."
               : "Kitchen store quantities with WAC cost. Purchases add stock directly to the kitchen."}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
           <Link href="/dashboard/purchase">
             <Button variant="outline" size="sm" className="rounded-xl">
               <Truck className="h-4 w-4 mr-1.5" />
@@ -747,9 +729,6 @@ export default function RestaurantIngredientWarehousePage() {
             sub: `Kitchen: ${kitchen?.name ?? "—"}`,
             icon: Warehouse,
           },
-        ].map((card) => (
-          <div
-            key={card.label}
         ]
           .filter((card) => {
             if (showGodown) return true;
@@ -757,6 +736,9 @@ export default function RestaurantIngredientWarehousePage() {
             return !l.includes("godown");
           })
           .map((card) => (
+          <div
+            key={card.label}
+            className="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm"
           >
             <div className="flex items-center gap-2 text-[10px] font-bold uppercase text-slate-500">
               <card.icon className="h-3.5 w-3.5" />
@@ -780,14 +762,14 @@ export default function RestaurantIngredientWarehousePage() {
             { id: "transfer", label: "Transfer", icon: ArrowRightLeft },
             { id: "history", label: "Transfer log", icon: History },
           ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
         )
           .filter((tab) =>
             showGodown ? true : tab.id !== "transfer" && tab.id !== "history"
           )
           .map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
             onClick={() => setDeskTab(tab.id)}
             className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-all ${
               deskTab === tab.id
@@ -807,10 +789,10 @@ export default function RestaurantIngredientWarehousePage() {
           <div className="p-4 border-b border-slate-100 space-y-3">
             <div className="flex flex-wrap gap-3 items-center justify-between">
               <h2 className="text-sm font-black text-slate-900">
-                Godown vs kitchen inventory
+                {showGodown ? "Godown vs kitchen inventory" : "Kitchen inventory"}
               </h2>
               <Input
-                {showGodown ? "Godown vs kitchen inventory" : "Kitchen inventory"}
+                value={searchFilter}
                 onChange={(e) => setSearchFilter(e.target.value)}
                 placeholder="Search name or code…"
                 className="h-9 w-56 text-xs"
@@ -825,12 +807,12 @@ export default function RestaurantIngredientWarehousePage() {
                   { id: "kitchen", label: "In kitchen" },
                   { id: "low", label: "Low / empty" },
                 ] as const
-              ).map((chip) => (
-                <button
-                  key={chip.id}
               )
                 .filter((chip) => showGodown || chip.id !== "godown")
                 .map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
                   onClick={() => setLocationFilter(chip.id)}
                   className={`px-3 py-1.5 rounded-lg text-[10px] font-bold border transition-all ${
                     locationFilter === chip.id
@@ -853,31 +835,31 @@ export default function RestaurantIngredientWarehousePage() {
                   <th className="text-left p-3">Ingredient</th>
                   <th className="text-left p-3">Code</th>
                   <th className="text-right p-3">WAC (pack · book)</th>
-                  <th className="text-right p-3 text-amber-800">
-                    {INGREDIENT_GODOWN_NAME}
-                  </th>
                   {showGodown ? (
                     <>
-                  <th className="text-right p-3 text-amber-800">
-                    {INGREDIENT_GODOWN_NAME}
-                  </th>
-                  <th className="text-right p-3 text-amber-700">Godown value</th>
+                      <th className="text-right p-3 text-amber-800">
+                        {INGREDIENT_GODOWN_NAME}
+                      </th>
+                      <th className="text-right p-3 text-amber-700">Godown value</th>
                     </>
                   ) : null}
+                  <th className="text-right p-3 text-orange-800">{KITCHEN_STORE_NAME}</th>
                   <th className="text-right p-3 text-orange-700">Kitchen value</th>
                   <th className="text-right p-3">Located total</th>
                   <th className="text-right p-3">Book qty</th>
                   <th className="text-right p-3">Unallocated</th>
-                  <th className="text-right p-3">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {stockMatrix.length === 0 ? (
                   <tr>
-                    <td colSpan={11} className="p-8 text-center text-slate-400">
+                    <td
+                      colSpan={showGodown ? 10 : 8}
+                      className="p-8 text-center text-slate-400"
+                    >
                       No rows for this filter — try another filter or purchase ingredients.
                     </td>
-                    <td colSpan={showGodown ? 11 : 9} className="p-8 text-center text-slate-400">
+                  </tr>
                 ) : (
                   stockMatrix.map(
                     ({
@@ -922,25 +904,25 @@ export default function RestaurantIngredientWarehousePage() {
                           variants={product.product_variants}
                         />
                       </td>
-                      <td className="p-3 text-right font-mono font-bold text-amber-900">
-                        <IngredientQtyDisplay
-                          qty={godownQty}
                       {showGodown ? (
                         <>
-                      <td className="p-3 text-right font-mono font-bold text-amber-900">
-                        <IngredientQtyDisplay
-                          qty={godownQty}
-                          unit={product.unit}
-                          variants={product.product_variants}
-                          warehouse
-                          secondaryClassName="text-[10px] font-semibold text-amber-800/90 mt-0.5 tabular-nums"
-                        />
-                      </td>
-                      <td className="p-3 text-right font-mono text-amber-800 text-[11px]">
-                        {formatRs(godownValue)}
-                      </td>
+                          <td className="p-3 text-right font-mono font-bold text-amber-900">
+                            <IngredientQtyDisplay
+                              qty={godownQty}
+                              unit={product.unit}
+                              variants={product.product_variants}
+                              warehouse
+                              secondaryClassName="text-[10px] font-semibold text-amber-800/90 mt-0.5 tabular-nums"
+                            />
+                          </td>
+                          <td className="p-3 text-right font-mono text-amber-800 text-[11px]">
+                            {formatRs(godownValue)}
+                          </td>
                         </>
                       ) : null}
+                      <td className="p-3 text-right font-mono font-bold text-orange-900">
+                        <IngredientQtyDisplay
+                          qty={kitchenQty}
                           unit={product.unit}
                           variants={product.product_variants}
                           warehouse
@@ -978,66 +960,8 @@ export default function RestaurantIngredientWarehousePage() {
                           warehouse
                         />
                       </td>
-                      <td className="p-3">
-                        <div className="flex justify-end gap-1">
-                          <Button
-                            type="button"
-                            size="sm"
-                          {showGodown ? (
-                            <>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={godownQty <= 0}
-                            onClick={() =>
-                              openTransfer(product.id, "godown_to_kitchen")
-                            }
-                            className="h-8 text-[10px] font-bold rounded-lg"
-                            title="Import to kitchen"
-                          >
-                            <ArrowDownToLine className="h-3 w-3 mr-1" />
-                            Import
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={kitchenQty <= 0}
-                            onClick={() =>
-                              openTransfer(product.id, "kitchen_to_godown")
-                            }
-                            className="h-8 text-[10px] font-bold rounded-lg"
-                            title="Return to godown"
-                          >
-                            <ArrowUpFromLine className="h-3 w-3 mr-1" />
-                            Return
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openAdjust(product.id, "godown")}
-                            className="h-8 text-[10px] font-bold rounded-lg border-violet-200 text-violet-900"
-                            title="Godown stock +/- adjust"
-                          >
-                            <SlidersHorizontal className="h-3 w-3 mr-0.5" />
-                            G±
-                          </Button>
-                            </>
-                          ) : null}
-                            variant="outline"
-                            onClick={() => openAdjust(product.id, "kitchen")}
-                            className="h-8 text-[10px] font-bold rounded-lg border-violet-200 text-violet-900"
-                            title="Kitchen stock +/- adjust"
-                          >
-                            <SlidersHorizontal className="h-3 w-3 mr-0.5" />
-                            K±
-                          </Button>
-                        </div>
-                      </td>
                     </tr>
-                  )
+                    )
                   )
                 )}
               </tbody>
@@ -1048,19 +972,19 @@ export default function RestaurantIngredientWarehousePage() {
                       Visible totals ({stockMatrix.length} SKU
                       {stockMatrix.length === 1 ? "" : "s"})
                     </td>
-                    <td className="p-3 text-right text-slate-400 text-[10px]">—</td>
-                    <td className="p-3 text-right font-mono font-bold">
-                      {formatRs(visibleTotals.godownValue)}
                     {showGodown ? (
                       <>
-                    <td className="p-3 text-right text-slate-400 text-[10px]">—</td>
-                    <td className="p-3 text-right font-mono font-bold">
-                      {formatRs(visibleTotals.godownValue)}
-                    </td>
+                        <td className="p-3 text-right text-slate-400 text-[10px]">—</td>
+                        <td className="p-3 text-right font-mono font-bold">
+                          {formatRs(visibleTotals.godownValue)}
+                        </td>
                       </>
                     ) : null}
+                    <td className="p-3 text-right text-slate-400 text-[10px]">—</td>
+                    <td className="p-3 text-right font-mono font-bold">
+                      {formatRs(visibleTotals.kitchenValue)}
                     </td>
-                    <td className="p-3" colSpan={4} />
+                    <td className="p-3" colSpan={3} />
                   </tr>
                 </tfoot>
               ) : null}
@@ -1149,7 +1073,7 @@ export default function RestaurantIngredientWarehousePage() {
                 placeholder="Select ingredient…"
               />
               {productId ? (
-                <p className="text-[10px] font-semibold text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <div className="text-[10px] font-semibold text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>Available at source:</span>
                   <IngredientQtyDisplay
                     qty={availableAtSource}
@@ -1168,7 +1092,7 @@ export default function RestaurantIngredientWarehousePage() {
                       )
                     )}
                   </span>
-                </p>
+                </div>
               ) : null}
             </div>
 
