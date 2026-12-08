@@ -84,7 +84,6 @@ export type PODetailItem = {
   productName: string;
   unit: string;
   variantName: string;
-  qtyDisplay?: string;
   batch_number?: string | null;
   expiry_date?: string | null;
   bonus_quantity?: number | null;

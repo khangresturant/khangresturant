@@ -32,29 +32,20 @@ export default function RestaurantReservationsPage() {
     const [rRes, tRes] = await Promise.all([
       supabase
         .from("restaurant_reservations")
-        .select("*")
+        .select("*, restaurant_tables(name)")
         .eq("shop_id", shopId)
         .order("reserved_at", { ascending: true })
         .limit(100),
       supabase.from("restaurant_tables").select("id, name").eq("shop_id", shopId).order("name"),
     ]);
-    const tableList = tRes.data || [];
-    const tableNameById = new Map(tableList.map((t) => [t.id, t.name]));
     if (rRes.error?.message?.includes("does not exist")) {
       toast.error("Run P1/P2 SQL from Restaurant DB Setup");
     } else if (rRes.error) {
       toast.error(rRes.error.message);
     } else {
-      const mapped = ((rRes.data as ReservationRow[]) || []).map((row) => ({
-        ...row,
-        restaurant_tables:
-          row.table_id && tableNameById.has(row.table_id)
-            ? { name: tableNameById.get(row.table_id)! }
-            : null,
-      }));
-      setRows(mapped);
+      setRows((rRes.data as any) || []);
     }
-    setTables(tableList);
+    setTables(tRes.data || []);
     setLoading(false);
   };
 

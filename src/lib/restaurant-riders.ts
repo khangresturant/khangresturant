@@ -79,17 +79,6 @@ export function restaurantPaymentLabel(mode?: string | null): string {
   return "CASH";
 }
 
-export function normalizeRestaurantPaymentMode(
-  raw?: string | null
-): RestaurantPaymentMode {
-  const m = String(raw || "cash").toLowerCase();
-  if (m === "bank" || m === "bank_transfer") return "bank";
-  if (m === "online" || m === "jazzcash" || m === "easypaisa" || m === "wallet") return "online";
-  if (m === "card") return "card";
-  if (m === "credit") return "credit";
-  return "cash";
-}
-
 export function pickAccountForPayment(
   accounts: { id: string; name: string }[],
   mode: RestaurantPaymentMode

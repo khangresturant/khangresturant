@@ -203,14 +203,10 @@ export function recipeRowsRequireMenuSizeColumn(
 
 const OFFLINE_TAKEAWAY_KEY = "restaurant_offline_takeaway_queue";
 
-export type OfflinePosOrderDraft = {
+export type OfflineTakeawayDraft = {
   id: string;
   shopId: string;
   createdAt: string;
-  posMode: "dining" | "takeaway" | "delivery";
-  tableId?: string | null;
-  waiterId?: string | null;
-  riderId?: string | null;
   customerName: string;
   customerPhone: string;
   cart: {
@@ -223,50 +219,34 @@ export type OfflinePosOrderDraft = {
   notes?: string;
 };
 
-/** @deprecated alias — same storage as {@link OfflinePosOrderDraft} */
-export type OfflineTakeawayDraft = OfflinePosOrderDraft;
-
-function normalizeOfflineDraft(row: OfflinePosOrderDraft): OfflinePosOrderDraft {
-  return {
-    ...row,
-    posMode: row.posMode || "takeaway",
-  };
-}
-
-export function loadOfflinePosOrderQueue(shopId: string): OfflinePosOrderDraft[] {
+export function loadOfflineTakeawayQueue(shopId: string): OfflineTakeawayDraft[] {
   if (typeof window === "undefined") return [];
   try {
     const raw = localStorage.getItem(OFFLINE_TAKEAWAY_KEY);
-    const all: OfflinePosOrderDraft[] = raw ? JSON.parse(raw) : [];
-    return all.filter((d) => d.shopId === shopId).map(normalizeOfflineDraft);
+    const all: OfflineTakeawayDraft[] = raw ? JSON.parse(raw) : [];
+    return all.filter((d) => d.shopId === shopId);
   } catch {
     return [];
   }
 }
 
-export const loadOfflineTakeawayQueue = loadOfflinePosOrderQueue;
-
-export function saveOfflinePosOrderDraft(draft: OfflinePosOrderDraft) {
+export function saveOfflineTakeawayDraft(draft: OfflineTakeawayDraft) {
   if (typeof window === "undefined") return;
   const raw = localStorage.getItem(OFFLINE_TAKEAWAY_KEY);
-  const all: OfflinePosOrderDraft[] = raw ? JSON.parse(raw) : [];
-  all.push(normalizeOfflineDraft(draft));
+  const all: OfflineTakeawayDraft[] = raw ? JSON.parse(raw) : [];
+  all.push(draft);
   localStorage.setItem(OFFLINE_TAKEAWAY_KEY, JSON.stringify(all));
 }
 
-export const saveOfflineTakeawayDraft = saveOfflinePosOrderDraft;
-
-export function clearOfflinePosOrderDraft(id: string) {
+export function clearOfflineTakeawayDraft(id: string) {
   if (typeof window === "undefined") return;
   const raw = localStorage.getItem(OFFLINE_TAKEAWAY_KEY);
-  const all: OfflinePosOrderDraft[] = raw ? JSON.parse(raw) : [];
+  const all: OfflineTakeawayDraft[] = raw ? JSON.parse(raw) : [];
   localStorage.setItem(
     OFFLINE_TAKEAWAY_KEY,
     JSON.stringify(all.filter((d) => d.id !== id))
   );
 }
-
-export const clearOfflineTakeawayDraft = clearOfflinePosOrderDraft;
 
 export function parseCrustOptions(raw: string | null | undefined): string[] {
   if (!raw?.trim()) return [...CRUST_OPTIONS];

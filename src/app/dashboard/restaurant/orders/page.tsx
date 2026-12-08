@@ -37,16 +37,13 @@ import {
   mapDbInvoiceItemsToReceiptLines,
   printRestaurantGuestBill,
   printRestaurantKOTDispatch,
-  printRestaurantRevisedGuestBill,
 } from "@/lib/restaurant-receipt-print";
 import { loadLatestKOTForInvoice } from "@/lib/restaurant-kitchen";
 import { invoiceItemsToKitchenKotLines } from "@/lib/restaurant-kot-line-build";
 import { staffPhone } from "@/lib/restaurant-riders";
 import { RestaurantBillEditHistoryModal } from "@/components/restaurant/RestaurantBillEditHistoryModal";
 import {
-  loadRestaurantBillEditPrefs,
   parseRestaurantEditHistory,
-  resolveRestaurantRevisedBillReprint,
   type RestaurantBillEditHistoryEntry,
 } from "@/lib/restaurant-bill-edit";
 import { invoiceItemDisplayName } from "@/lib/restaurant-deal-slots";
@@ -162,7 +159,7 @@ export default function RestaurantOrdersPage() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [paymentFilter, setPaymentFilter] = useState("all");
   const [serviceFilter, setServiceFilter] = useState("all");
-  const [dateFilter, setDateFilter] = useState("week");
+  const [dateFilter, setDateFilter] = useState("today");
   const [page, setPage] = useState(1);
   const [settleOrder, setSettleOrder] = useState<SettleOrderData | null>(null);
   const [receiptSettings, setReceiptSettings] = useState<any>(DEFAULT_RECEIPT_SETTINGS);
@@ -599,42 +596,29 @@ export default function RestaurantOrdersPage() {
   const handleReprintRevised = async (order: OrderRow) => {
     const lines = mapDbInvoiceItemsToReceiptLines(order.invoice_items);
     const subtotal = lines.reduce((s, i) => s + i.unit_price * i.quantity, 0);
-    const netTotal =
-      Number(order.total_amount) ||
-      Math.max(0, subtotal + (Number(order.tax_amount) || 0) - (Number(order.discount) || 0));
-    const baseInput = {
-      invoiceId: order.id,
-      orderNumber: order.order_number,
-      tableName: order.tableName || null,
-      serviceType: order.service_type,
-      ...orderGuestDetails(order),
-      items: lines,
-      subtotal,
-      discount: Number(order.discount) || 0,
-      taxRate: Number(order.tax_rate) || 0,
-      taxAmount: Number(order.tax_amount) || 0,
-      netTotal,
-      settings: receiptSettings,
-      shopDetails: shopDetailsForPrint(),
-      companyRow: companyDetails,
-      createdAt: order.created_at,
-    };
-    const onError = (msg: string) =>
-      toast.error(isEn ? msg : `${msg} - تھرمل پرنٹر ڈیفالٹ بنائیں`);
-    const revised = resolveRestaurantRevisedBillReprint(order.edit_history, netTotal);
-    const editPrefs = loadRestaurantBillEditPrefs(shopId);
-    if (revised) {
-      await printRestaurantRevisedGuestBill(
-        {
-          ...baseInput,
-          ...revised,
-          showChangeDetails: editPrefs.showChangeDetailsOnReceipt,
-        },
-        { onError }
-      );
-      return;
-    }
-    await printRestaurantGuestBill(baseInput, { onError });
+    await printRestaurantGuestBill(
+      {
+        invoiceId: order.id,
+        orderNumber: order.order_number,
+        tableName: order.tableName || null,
+        serviceType: order.service_type,
+        ...orderGuestDetails(order),
+        items: lines,
+        subtotal,
+        discount: Number(order.discount) || 0,
+        taxRate: Number(order.tax_rate) || 0,
+        taxAmount: Number(order.tax_amount) || 0,
+        netTotal: Number(order.total_amount) || Math.max(0, subtotal + (Number(order.tax_amount) || 0) - (Number(order.discount) || 0)),
+        settings: receiptSettings,
+        shopDetails: shopDetailsForPrint(),
+        companyRow: companyDetails,
+        createdAt: order.created_at,
+      },
+      {
+        onError: (msg) =>
+          toast.error(isEn ? msg : `${msg} - تھرمل پرنٹر ڈیفالٹ بنائیں`),
+      }
+    );
   };
 
   const openOrderHistory = (order: OrderRow) => {
@@ -728,10 +712,6 @@ export default function RestaurantOrdersPage() {
         unit_price: Number(i.unit_price),
         packing_name: i.packing_name,
         menu_size_id: i.menu_size_id,
-        menu_size_name:
-          i.packing_name && !String(i.packing_name).startsWith("{")
-            ? i.packing_name
-            : null,
       })),
       line_items: order.invoice_items.map((i) => ({
         name: i.products?.name
@@ -808,9 +788,7 @@ export default function RestaurantOrdersPage() {
           </select>
         </div>
         <div>
-          <label className="text-[10px] font-bold text-slate-500 uppercase">
-            {isEn ? "Date range" : "تاریخ"}
-          </label>
+          <label className="text-[10px] font-bold text-slate-500 uppercase">Date</label>
           <select value={dateFilter} onChange={(e) => { setDateFilter(e.target.value); setPage(1); }} className="block mt-1 border rounded-lg px-2 py-1.5 text-xs">
             <option value="today">Today</option>
             <option value="yesterday">Yesterday</option>
@@ -1057,7 +1035,7 @@ export default function RestaurantOrdersPage() {
                 total_amount: historyOrder.total_amount,
                 discount: historyOrder.discount,
                 tax_amount: historyOrder.tax_amount,
-                paid_amount: historyOrder.paid_amount ?? undefined,
+                paid_amount: historyOrder.paid_amount,
               }
             : null
         }
