@@ -1,30 +1,34 @@
 /**
- * Single switch: Supabase (cloud) vs local SQLite.
+ * Database backend switch.
  *
- * ENV (one place):
- *   NEXT_PUBLIC_USE_LOCAL_SQLITE=true  → local file DB + mock Supabase API
- *   NEXT_PUBLIC_USE_LOCAL_SQLITE=false + SUPABASE URL/KEY → cloud
- *
- * App code should NOT read those env vars directly — use getDatabaseBackend() / usesLocalDatabase().
- * Full rules: docs/DATABASE_BACKEND.md
+ * Active install: Neon PostgreSQL only (`isNeonDatabaseOnly()` in config).
+ * Supabase PostgREST and local SQLite paths are kept for legacy `runWithBackend` branches
+ * but are disabled via config — new code should use `createClient()` → `/api/neon-query`.
  */
 
 import {
   isLocalSqliteEnabled,
   isMockSupabaseEnabled,
+  isNeonDatabaseOnly,
   usesLocalDatabase,
 } from "@/lib/config";
 
-export type DatabaseBackend = "local-sqlite" | "supabase-cloud";
+export type DatabaseBackend = "neon-postgres" | "local-sqlite" | "supabase-cloud";
 
 /** Which physical backend is active right now. */
 export function getDatabaseBackend(): DatabaseBackend {
+  if (isNeonDatabaseOnly()) return "neon-postgres";
   return usesLocalDatabase() ? "local-sqlite" : "supabase-cloud";
 }
 
 /** Human-readable label for logs / settings UI. */
 export function describeDatabaseBackend(): string {
-  if (getDatabaseBackend() === "supabase-cloud") return "Supabase (Postgres + PostgREST)";
+  if (getDatabaseBackend() === "neon-postgres") {
+    return "Neon PostgreSQL (/api/neon-query)";
+  }
+  if (getDatabaseBackend() === "supabase-cloud") {
+    return "Supabase (Postgres + PostgREST)";
+  }
   const bits: string[] = [];
   if (isLocalSqliteEnabled()) bits.push("better-sqlite3 file");
   if (isMockSupabaseEnabled()) bits.push("NEXT_PUBLIC_USE_MOCK");

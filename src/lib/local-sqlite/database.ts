@@ -2,6 +2,7 @@ import "server-only";
 import fs from "fs";
 import path from "path";
 import Database from "better-sqlite3";
+import { isNeonDatabaseOnly } from "@/lib/config";
 
 const DEFAULT_REL = path.join("data", "cafe-master.sqlite");
 
@@ -14,6 +15,11 @@ export function getSqlitePath(): string {
 }
 
 export function getLocalSqliteDb(): Database.Database {
+  if (isNeonDatabaseOnly()) {
+    throw new Error(
+      "Local SQLite is disabled. All reads/writes must go through Neon PostgreSQL (/api/neon-query)."
+    );
+  }
   if (db) return db;
   const filePath = getSqlitePath();
   fs.mkdirSync(path.dirname(filePath), { recursive: true });

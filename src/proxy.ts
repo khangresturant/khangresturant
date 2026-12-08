@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { isSuperAdmin } from "@/lib/auth/roles";
-import { usesLocalDatabase } from "@/lib/config";
+import { isNeonDatabaseOnly, usesLocalDatabase } from "@/lib/config";
 
 /**
  * Next.js 16 Proxy (formerly middleware).
@@ -23,7 +23,8 @@ export async function proxy(request: NextRequest) {
   const url = process.env.SUPABASE_INTERNAL_URL?.trim() || publicUrl;
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 
-  if (usesLocalDatabase()) {
+  // Neon-only: auth/session via cookies + /api/neon-query — Supabase middleware off.
+  if (usesLocalDatabase() || isNeonDatabaseOnly()) {
     return response;
   }
 
