@@ -22,6 +22,8 @@ export type ReceiptSettings = {
   showWebsite: boolean;
   showHeaderTagline: boolean;
   headerTagline: string;
+  headerShopNameFontSize?: number;
+  headerTaglineFontSize?: number;
   footerText: string;
   showItemCode: boolean;
   showDiscount: boolean;

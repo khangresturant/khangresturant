@@ -112,9 +112,16 @@ async function applyMigrations() {
     `);
 
     // 8. Restaurant tables table_number
-    console.log("8. Migrating restaurant_tables (table_number)...");
+    console.log("8. Migrating restaurant_tables (table_number, floor_name, section_name)...");
     await client.query(`
       ALTER TABLE restaurant_tables ADD COLUMN IF NOT EXISTS table_number VARCHAR(50);
+      ALTER TABLE restaurant_tables ADD COLUMN IF NOT EXISTS floor_name VARCHAR(50) DEFAULT 'Ground';
+      ALTER TABLE restaurant_tables ADD COLUMN IF NOT EXISTS section_name VARCHAR(50);
+    `);
+
+    console.log("8b. Migrating register_sessions (expected_closing_balance for shift close)...");
+    await client.query(`
+      ALTER TABLE register_sessions ADD COLUMN IF NOT EXISTS expected_closing_balance double precision;
     `);
 
     // 9. Purchase orders party_id compatibility

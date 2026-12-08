@@ -27,6 +27,10 @@ import {
   computeDealCatalogOriginal,
   type MenuSizePriceRow,
 } from "@/lib/restaurant-deal-pricing";
+import {
+  fetchRestaurantMenuSizesCatalog,
+  RESTAURANT_MENU_SIZE_SELECT_PRICING,
+} from "@/lib/restaurant-menu-sizes-catalog";
 
 type Product = { id: string; name: string; sale_price_single: number };
 
@@ -57,16 +61,14 @@ export default function RestaurantDealsPage() {
     if (!shopId) return;
     setLoading(true);
     try {
-      const [dealsRes, prodRes, sizesRes] = await Promise.all([
+      const [dealsRes, prodRes, sizesCatalog] = await Promise.all([
         supabase.from("restaurant_deals").select(`
           *, restaurant_deal_items ( id, product_id, quantity, size_name, item_type, slot_label, allowed_product_ids, products ( name ) )
         `).eq("shop_id", shopId).order("name"),
         supabase.from("products").select("id, name, sale_price_single, is_ingredient").eq("shop_id", shopId).order("name"),
-        supabase
-          .from("restaurant_menu_sizes")
-          .select("id, product_id, size_name, price")
-          .eq("shop_id", shopId)
-          .eq("is_available", true),
+        fetchRestaurantMenuSizesCatalog(supabase, shopId, {
+          select: RESTAURANT_MENU_SIZE_SELECT_PRICING,
+        }),
       ]);
 
       if (dealsRes.error && !dealsRes.error.message.includes("does not exist")) throw dealsRes.error;
@@ -77,27 +79,25 @@ export default function RestaurantDealsPage() {
         )
       );
       const byProduct: Record<string, string[]> = {};
-      for (const row of sizesRes.data || []) {
-        const pid = row.product_id as string;
-        const name = String(row.size_name || "").trim();
+      for (const row of sizesCatalog.catalog.rows) {
+        const pid = row.product_id;
+        const name = row.size_name;
         if (!pid || !name) continue;
         if (!byProduct[pid]) byProduct[pid] = [];
         if (!byProduct[pid].includes(name)) byProduct[pid].push(name);
       }
       setSizeNamesByProduct(byProduct);
-      setMenuSizeRows(
-        (sizesRes.data || []).map((row: any) => ({
-          id: row.id,
-          product_id: row.product_id,
-          size_name: String(row.size_name || "").trim(),
-          price: Number(row.price) || 0,
-        }))
-      );
+      setMenuSizeRows(sizesCatalog.catalog.priceRows);
     } catch (e: any) {
-      if (e.message?.includes("does not exist")) {
+      const msg = String(e?.message || e);
+      if (msg.includes("slot_label") || msg.includes("allowed_product_ids")) {
+        toast.error(
+          "Database missing deal columns — on VPS run: bash scripts/apply-migrations-root.sh (needs root Docker)"
+        );
+      } else if (msg.includes("does not exist")) {
         toast.error("Run restaurant_extended_schema.sql migration first");
       } else {
-        toast.error(e.message);
+        toast.error(msg);
       }
     } finally {
       setLoading(false);
@@ -280,6 +280,9 @@ export default function RestaurantDealsPage() {
       }
 
       toast.success(editingDeal ? "Deal updated" : "Deal created");
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("restaurant-deals-refresh"));
+      }
       setIsModalOpen(false);
       load();
     } catch (e: any) {
