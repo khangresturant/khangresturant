@@ -1,5 +1,5 @@
 /** Production desktop shell loads this host (no embedded localhost server). */
-const DEFAULT_REMOTE_APP_URL = "https://flame9.falconswift.online";
+const DEFAULT_REMOTE_APP_URL = "https://khangresturant.falconswift.online";
 
 const TAB_BAR_HEIGHT = 46;
 

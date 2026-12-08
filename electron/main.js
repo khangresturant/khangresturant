@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog } = require("electron");
 const path = require("path");
 const http = require("http");
+const https = require("https");
 const net = require("net");
 const os = require("os");
 const { printThermalSilent } = require("./printer");
@@ -39,9 +40,22 @@ app.on("second-instance", () => {
 
 function checkServerReady(url) {
   return new Promise((resolve) => {
-    const req = http.get(url, (res) => {
-      resolve(res.statusCode >= 200 && res.statusCode < 500);
-    });
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      resolve(false);
+      return;
+    }
+    const lib = parsed.protocol === "https:" ? https : http;
+    const req = lib.get(
+      url,
+      { timeout: 8000, rejectUnauthorized: true },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode >= 200 && res.statusCode < 500);
+      }
+    );
     req.on("error", () => resolve(false));
     req.setTimeout(8000, () => {
       req.destroy();
@@ -361,26 +375,36 @@ app.whenReady().then(async () => {
     }
   }
 
-  const ready = await waitForServer(appBaseUrl, app.isPackaged ? 120000 : 60000);
-  if (!ready) {
-    dialog.showErrorBox(
-      "Connection Failed",
-      app.isPackaged
-        ? `Could not reach ${appBaseUrl}.\n\nCheck internet connection and that Flame9 is online, then restart Cook Swift.`
-        : `Could not connect to ${appBaseUrl}.\n\nStart Next.js (npm run dev) or set ELECTRON_APP_URL.`
-    );
-    return;
-  }
-
   const preloadPath = path.join(__dirname, "preload.js");
+  const loginUrl = `${appBaseUrl.replace(/\/$/, "")}/login`;
+
   tabManager = new TabManager(mainWindow, {
     appOrigin: appBaseUrl,
     defaultPath: "/login",
     preloadPath,
   });
+  tabManager.createTab(loginUrl);
+  const syncChromeTabs = () => tabManager?.pushStateToChrome();
+  if (mainWindow.webContents.isLoadingMainFrame()) {
+    mainWindow.webContents.once("did-finish-load", syncChromeTabs);
+  } else {
+    syncChromeTabs();
+  }
 
-  tabManager.createTab(`${appBaseUrl.replace(/\/$/, "")}/login`);
-  tabManager.pushStateToChrome();
+  const ready = await waitForServer(appBaseUrl, app.isPackaged ? 45000 : 60000);
+  if (!ready) {
+    const message = app.isPackaged
+      ? `Could not verify ${appBaseUrl} yet.\n\nThe login tab is still open — check your internet connection or try Reload.`
+      : `Could not connect to ${appBaseUrl}.\n\nStart Next.js (npm run dev) or set ELECTRON_APP_URL.`;
+    console.warn("[Electron]", message);
+    if (!app.isPackaged) {
+      dialog.showMessageBoxSync(mainWindow, {
+        type: "warning",
+        title: "Connection Failed",
+        message,
+      });
+    }
+  }
 });
 
 function cleanupProcess() {

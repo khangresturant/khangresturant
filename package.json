@@ -96,7 +96,7 @@
       "runtime/**/*"
     ],
     "win": {
-      "icon": "public/icon.ico",
+      "icon": "electron/icon.ico",
       "target": [
         {
           "target": "nsis",

@@ -71,7 +71,7 @@ class TabManager {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: false,
-        partition: "persist:flame9-desktop",
+        partition: "persist:cook-swift-desktop",
       },
     });
 

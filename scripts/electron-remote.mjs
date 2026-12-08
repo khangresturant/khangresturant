@@ -11,7 +11,7 @@ const electronPath = require("electron");
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 process.env.ELECTRON_APP_URL =
-  process.env.ELECTRON_APP_URL || "https://flame9.falconswift.online";
+  process.env.ELECTRON_APP_URL || "https://khangresturant.falconswift.online";
 
 const child = spawn(electronPath, ["."], {
   cwd: root,
