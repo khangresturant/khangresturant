@@ -1,3 +1,4 @@
+import { AccountsAiAgentWidget } from "@/components/ai/AccountsAiAgentWidget";
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
@@ -172,6 +173,7 @@ export default function RootLayout({
           <RegisterSW />
           {children}
           <Toaster position="top-center" />
+          <AccountsAiAgentWidget />
         </LanguageProvider>
       </body>
     </html>

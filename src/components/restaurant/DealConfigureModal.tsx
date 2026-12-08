@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { X, Check, Search } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
@@ -26,9 +26,7 @@ import {
   type MenuSizePriceRow,
   salePriceForProductSize,
 } from "@/lib/restaurant-deal-pricing";
-import { fetchRestaurantMenuSizesCatalog } from "@/lib/restaurant-menu-sizes-catalog";
 import { roundMoney } from "@/lib/restaurant-recipe-cost";
-import { cn } from "@/lib/utils";
 
 export type DealCartConfirmPayload = {
   cartItemId: string;
@@ -49,16 +47,9 @@ type Props = {
   deal: RestaurantDeal;
   onClose: () => void;
   onConfirm: (payload: DealCartConfirmPayload) => void;
-  /** When opened from POS, avoids a second full size fetch */
-  preloadedMenuSizes?: MenuSizePriceRow[];
 };
 
-export function DealConfigureModal({
-  deal,
-  onClose,
-  onConfirm,
-  preloadedMenuSizes,
-}: Props) {
+export function DealConfigureModal({ deal, onClose, onConfirm }: Props) {
   const { shopId } = useShop();
   const supabase = createClient();
   const [products, setProducts] = useState<{ id: string; name: string; purchase_price_single?: number }[]>([]);
@@ -68,9 +59,6 @@ export function DealConfigureModal({
   const [confirming, setConfirming] = useState(false);
   const [choices, setChoices] = useState<Record<string, { productId: string; productName: string; sizeName?: string }>>({});
   const [slotSearch, setSlotSearch] = useState<Record<string, string>>({});
-  const [activeSlotIndex, setActiveSlotIndex] = useState(0);
-  const [focusedPickIndex, setFocusedPickIndex] = useState(0);
-  const slotGridRef = useRef<HTMLDivElement>(null);
 
   const slots = useMemo(
     () => (deal.restaurant_deal_items || []).map((i) => normalizeDealItem(i as RestaurantDealItemRow)),
@@ -79,26 +67,34 @@ export function DealConfigureModal({
 
   useEffect(() => {
     if (!shopId) return;
-    if (preloadedMenuSizes !== undefined) {
-      setMenuSizes(preloadedMenuSizes);
-    }
     (async () => {
-      const prodRes = await supabase
-        .from("products")
-        .select("id, name, purchase_price_single, is_ingredient, show_in_restaurant_pos")
-        .eq("shop_id", shopId)
-        .order("name");
+      const [prodRes, szRes] = await Promise.all([
+        supabase
+          .from("products")
+          .select("id, name, purchase_price_single, is_ingredient, show_in_restaurant_pos")
+          .eq("shop_id", shopId)
+          .order("name"),
+        supabase
+          .from("restaurant_menu_sizes")
+          .select("id, product_id, size_name, price, is_available")
+          .eq("shop_id", shopId),
+      ]);
       const rows = (prodRes.data || []).filter(
         (p: any) => p.is_ingredient !== true && p.show_in_restaurant_pos !== false
       );
       setProducts(rows);
-      if (preloadedMenuSizes !== undefined) return;
-      const { catalog } = await fetchRestaurantMenuSizesCatalog(supabase, shopId, {
-        select: "id, product_id, size_name, price, is_available",
-      });
-      setMenuSizes(catalog.priceRows);
+      setMenuSizes(
+        (szRes.data || [])
+          .filter((s: any) => s.is_available !== false)
+          .map((s: any) => ({
+            id: s.id,
+            product_id: s.product_id,
+            size_name: s.size_name,
+            price: Number(s.price) || 0,
+          }))
+      );
     })();
-  }, [shopId, supabase, preloadedMenuSizes]);
+  }, [shopId, supabase]);
 
   useEffect(() => {
     if (!shopId) return;
@@ -152,98 +148,6 @@ export function DealConfigureModal({
       ...prev,
       [slotId]: { productId, productName, sizeName },
     }));
-  };
-
-  const sizesForProduct = (productId: string) =>
-    menuSizes.filter((s) => s.product_id === productId);
-
-  const pickSlotProduct = (
-    slotKey: string,
-    slot: RestaurantDealItemRow,
-    productId: string,
-    productName: string,
-    sizeOverride?: string
-  ) => {
-    const lockedSize = slot.size_name && slot.size_name !== "Standard" ? slot.size_name : undefined;
-    const sizes = sizesForProduct(productId);
-    const sizeName =
-      sizeOverride ||
-      lockedSize ||
-      (sizes.length === 1 ? sizes[0]?.size_name : undefined);
-    setSlotChoice(slotKey, productId, productName, sizeName);
-  };
-
-  useEffect(() => {
-    const firstChoice = slots.findIndex((s) => normalizeDealItem(s).item_type === "choice");
-    setActiveSlotIndex(firstChoice >= 0 ? firstChoice : 0);
-    setFocusedPickIndex(0);
-    requestAnimationFrame(() => slotGridRef.current?.focus());
-  }, [deal.id, slots]);
-
-  const choiceSlotIndexes = useMemo(
-    () =>
-      slots
-        .map((s, idx) => ({ s, idx }))
-        .filter(({ s }) => normalizeDealItem(s).item_type === "choice"),
-    [slots]
-  );
-
-  useEffect(() => {
-    setFocusedPickIndex(0);
-  }, [activeSlotIndex, slotSearch]);
-
-  const activeChoiceMeta = useMemo(() => {
-    const target = slots[activeSlotIndex];
-    if (!target || normalizeDealItem(target).item_type !== "choice") return null;
-    const nSlot = normalizeDealItem(target);
-    const slotKey = dealSlotKey(nSlot, activeSlotIndex);
-    const allowed = parseAllowedProductIds(target.allowed_product_ids);
-    const options = resolveSlotProductOptions(allowed, products, menuSizes, target.size_name);
-    const q = slotSearch[slotKey] || "";
-    const filtered = filterAndRankProducts(options as any, q, {}).slice(0, 24);
-    return { slot: target, nSlot, slotKey, filtered };
-  }, [activeSlotIndex, menuSizes, products, slotSearch, slots]);
-
-  const handleSlotGridKeyDown = (e: React.KeyboardEvent) => {
-    if (!activeChoiceMeta) return;
-    const { filtered, slotKey, slot } = activeChoiceMeta;
-    const len = filtered.length;
-    const cols = typeof window !== "undefined" && window.innerWidth >= 640 ? 2 : 1;
-
-    if (e.altKey && e.key >= "1" && e.key <= "9") {
-      const n = Number(e.key) - 1;
-      if (n < slots.length) {
-        e.preventDefault();
-        setActiveSlotIndex(n);
-      }
-      return;
-    }
-
-    if (e.key === "ArrowRight" && len) {
-      e.preventDefault();
-      setFocusedPickIndex((i) => Math.min(len - 1, i + 1));
-    } else if (e.key === "ArrowLeft" && len) {
-      e.preventDefault();
-      setFocusedPickIndex((i) => Math.max(0, i - 1));
-    } else if (e.key === "ArrowDown" && len) {
-      e.preventDefault();
-      const next = focusedPickIndex + cols;
-      if (next < len) setFocusedPickIndex(next);
-    } else if (e.key === "ArrowUp" && len) {
-      e.preventDefault();
-      const next = focusedPickIndex - cols;
-      if (next >= 0) setFocusedPickIndex(next);
-    } else if (e.key === "Enter" && len) {
-      e.preventDefault();
-      const p = filtered[focusedPickIndex] as { id: string; name: string };
-      if (p?.id) pickSlotProduct(slotKey, slot, p.id, p.name);
-    } else if (e.key === "Tab" && !e.shiftKey) {
-      const nextChoice = choiceSlotIndexes.find(({ idx }) => idx > activeSlotIndex);
-      if (nextChoice) {
-        e.preventDefault();
-        setActiveSlotIndex(nextChoice.idx);
-      }
-    }
   };
 
   const slotHasChoice = (s: RestaurantDealItemRow, idx: number) =>
@@ -315,9 +219,7 @@ export function DealConfigureModal({
         <div className="sticky top-0 bg-white border-b px-5 py-4 flex justify-between items-start gap-3">
           <div>
             <h3 className="text-lg font-black text-slate-900">{deal.name}</h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Grid pick per slot · Alt+1…9 slot · arrows · Enter · Tab next choice slot
-            </p>
+            <p className="text-xs text-slate-500 mt-0.5">Pick each item in the combo, then add to order.</p>
             <p className="text-sm font-black text-orange-700 mt-1">Rs {Number(deal.deal_price).toLocaleString()}</p>
           </div>
           <button type="button" onClick={onClose} className="p-2 rounded-lg hover:bg-slate-100">
@@ -325,12 +227,7 @@ export function DealConfigureModal({
           </button>
         </div>
 
-        <div
-          ref={slotGridRef}
-          tabIndex={0}
-          onKeyDown={handleSlotGridKeyDown}
-          className="p-5 space-y-4 outline-none focus:ring-2 focus:ring-orange-200 rounded-lg"
-        >
+        <div className="p-5 space-y-4">
           {slots.map((slot, idx) => {
             const nSlot = normalizeDealItem(slot);
             const slotKey = dealSlotKey(nSlot, idx);
@@ -342,18 +239,8 @@ export function DealConfigureModal({
             const filtered = filterAndRankProducts(options as any, q, {}).slice(0, 15);
             const picked = resolveDealSlotChoice(choices, nSlot, idx);
 
-            const slotActive = activeSlotIndex === idx;
             return (
-              <div
-                key={slot.id}
-                className={cn(
-                  "rounded-xl border p-4 transition-all",
-                  slotActive && isChoice
-                    ? "border-orange-400 bg-orange-50/60 ring-1 ring-orange-300"
-                    : "border-slate-200 bg-slate-50/50"
-                )}
-                onClick={() => isChoice && setActiveSlotIndex(idx)}
-              >
+              <div key={slot.id} className="rounded-xl border border-slate-200 p-4 bg-slate-50/50">
                 <div className="flex justify-between items-center mb-2">
                   <div>
                     <div className="text-[10px] font-black text-orange-600 uppercase">Slot {idx + 1}</div>
@@ -382,73 +269,37 @@ export function DealConfigureModal({
                         onChange={(e) => setSlotSearch((prev) => ({ ...prev, [slotKey]: e.target.value }))}
                       />
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {filtered.map((p, pickIdx) => {
+                    <motion.div layout="position" className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {filtered.map((p) => {
                         const selected = picked?.productId === p.id;
-                        const pSizes = sizesForProduct(p.id!);
-                        const lockedSize =
-                          slot.size_name && slot.size_name !== "Standard"
-                            ? slot.size_name
-                            : null;
-                        const isPickFocused =
-                          slotActive && focusedPickIndex === pickIdx;
+                        const pSizes = menuSizes
+                          .filter((s) => s.product_id === p.id && s.is_available !== false)
+                          .map((s) => s.size_name)
+                          .join(" · ");
                         return (
-                          <div
+                          <motion.button
+                            layout
+                            type="button"
                             key={p.id}
-                            className={cn(
-                              "rounded-lg border p-2 text-xs transition",
+                            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                            onClick={() => setSlotChoice(slotKey, p.id!, p.name, slot.size_name || undefined)}
+                            className={`text-left px-3 py-2 rounded-lg border text-xs font-bold transition ${
                               selected
-                                ? "border-orange-500 bg-orange-50 ring-1 ring-orange-400"
-                                : isPickFocused
-                                  ? "border-blue-500 bg-blue-50/50 ring-1 ring-blue-300"
-                                  : "border-slate-200 bg-white"
-                            )}
+                                ? "border-orange-500 bg-orange-50 text-orange-900 ring-1 ring-orange-400"
+                                : "border-slate-200 bg-white hover:border-orange-300 text-slate-800"
+                            }`}
                           >
-                            <button
-                              type="button"
-                              onClick={() =>
-                                pickSlotProduct(slotKey, slot, p.id!, p.name)
-                              }
-                              className="w-full text-left font-bold text-slate-900"
-                            >
-                              {p.name}
-                              {selected && (
-                                <Check size={12} className="inline ml-1 text-orange-600" />
-                              )}
-                            </button>
-                            {lockedSize ? (
-                              <p className="text-[9px] text-slate-500 mt-1">Size: {lockedSize}</p>
-                            ) : pSizes.length > 0 ? (
-                              <div className="flex flex-wrap gap-1 mt-1.5">
-                                {pSizes.map((sz) => (
-                                  <button
-                                    key={sz.id}
-                                    type="button"
-                                    onClick={() =>
-                                      setSlotChoice(
-                                        slotKey,
-                                        p.id!,
-                                        p.name,
-                                        sz.size_name
-                                      )
-                                    }
-                                    className={cn(
-                                      "px-1.5 py-0.5 rounded text-[9px] font-bold border",
-                                      picked?.productId === p.id &&
-                                        picked?.sizeName === sz.size_name
-                                        ? "bg-slate-900 text-white border-slate-900"
-                                        : "bg-slate-100 border-slate-200 hover:bg-slate-200"
-                                    )}
-                                  >
-                                    {sz.size_name}
-                                  </button>
-                                ))}
+                            <div className="block">{p.name}</div>
+                            {pSizes ? (
+                              <div className="block text-[9px] font-normal text-slate-500 mt-0.5">
+                                This item: {pSizes}
                               </div>
                             ) : null}
-                          </div>
+                            {selected && <Check size={12} className="inline ml-1 text-orange-600" />}
+                          </motion.button>
                         );
                       })}
-                    </div>
+                    </motion.div>
                     {filtered.length === 0 && (
                       <p className="text-[10px] text-red-600 font-semibold">No items configured for this slot - edit the deal in Deals & Combos.</p>
                     )}

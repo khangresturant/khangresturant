@@ -26,28 +26,6 @@ export function getPlatformShopId(): string {
   return process.env.NEXT_PUBLIC_PLATFORM_SHOP_ID || "";
 }
 
-/** Restaurant / public menu shop (not the SaaS platform shop id). */
-export function getFlame9MenuShopId(): string {
-  return (
-    process.env.NEXT_PUBLIC_PUBLIC_MENU_SHOP_ID?.trim() ||
-    process.env.PUBLIC_MENU_SHOP_ID?.trim() ||
-    ""
-  );
-}
-
-/** Single-tenant business shop id (browser + server). */
-export function getConfiguredTenantShopId(): string {
-  const brand = (process.env.NEXT_PUBLIC_BRAND || "").toLowerCase();
-  if (brand === "flame9") {
-    return getFlame9MenuShopId();
-  }
-  return (
-    getFlame9MenuShopId() ||
-    process.env.NEXT_PUBLIC_PLATFORM_SHOP_ID?.trim() ||
-    ""
-  );
-}
-
 export function getServiceRoleKey(): string | undefined {
   return process.env.SUPABASE_SERVICE_ROLE_KEY || undefined;
 }

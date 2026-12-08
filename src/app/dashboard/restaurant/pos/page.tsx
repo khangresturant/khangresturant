@@ -8,7 +8,7 @@ import {
   Search, ShoppingCart, UserPlus, Trash2, Plus, Minus, 
   Check, X, Printer, Loader2, DollarSign, ArrowRight, ArrowLeft,
   Store, Utensils, Coffee, Users, Layers, MessageSquare, ChefHat, Menu,
-  ClipboardList, Receipt, Bell, Tag, RefreshCw
+  ClipboardList, Receipt, Bell, Tag, RefreshCw, Edit
 } from "lucide-react";
 import { RestaurantDealsTab } from "@/components/restaurant/RestaurantDealsTab";
 import { DealConfigureModal } from "@/components/restaurant/DealConfigureModal";
@@ -18,10 +18,7 @@ import { RestaurantPosPrinterStrip } from "@/components/restaurant/RestaurantPos
 import { WaiterNotificationsDialog, useWaiterNotificationCount } from "@/components/restaurant/WaiterNotificationsDialog";
 import type { MenuSize } from "@/lib/restaurant-deals";
 import { useShop } from "@/context/ShopContext";
-import { notifyLeadersAfterSuccess } from "@/lib/notifications/client-emit";
-import { buildRestaurantOrderKotNotification } from "@/lib/notifications/builders";
 import { createClient } from "@/lib/supabase/client";
-import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -43,7 +40,6 @@ import {
   KITCHEN_POLL_INTERVAL_MS,
   shouldPollKitchenLive,
 } from "@/lib/restaurant-kitchen";
-import { EMBED_INVOICE_RESTAURANT_TABLE_NAME } from "@/lib/restaurant/supabase-embeds";
 import {
   type RestaurantOrderStatus,
   RESTAURANT_ORDER_STATUS_LABELS,
@@ -54,8 +50,6 @@ import {
   generateDailyOrderNumber,
   normalizeOrderStatus,
   applyRestaurantOrderCostAndStock,
-  insertInvoiceItemsResilient,
-  insertRestaurantDraftInvoiceResilient,
   invoiceLinesForCost,
 } from "@/lib/restaurant-orders";
 import { fetchRestaurantModifiers } from "@/lib/restaurant-modifiers";
@@ -63,48 +57,40 @@ import {
   CRUST_OPTIONS,
   fetchStations,
   parseCrustOptions,
-  saveOfflinePosOrderDraft,
-  loadOfflinePosOrderQueue,
+  saveOfflineTakeawayDraft,
+  loadOfflineTakeawayQueue,
   clearOfflineTakeawayDraft,
   type RestaurantStation,
 } from "@/lib/restaurant-ops";
-import {
-  posCartDiffersFromBaseline,
-  posCartLineGroupKey,
-  posCartNeedsKotSend,
-} from "@/lib/restaurant/pos-cart-utils";
-import {
-  runRestaurantBackgroundTask,
-  warnRestaurantBackgroundPrint,
-} from "@/lib/restaurant/pos-kot-background";
-import { fetchInvoiceCartSnapshot } from "@/lib/restaurant/pos-invoice-snapshot";
-import {
-  countKitchenTicketsForInvoice,
-  dispatchFullBillKitchenTicket,
-} from "@/lib/restaurant-kitchen";
+import { dispatchKitchenTicket } from "@/lib/restaurant-kitchen";
 import {
   shouldAutoAppendBillVersion,
   persistRestaurantDraftBillEdit,
   computeRestaurantBillChanges,
+  computeKitchenDispatchDelta,
+  computeKitchenPrepareActualLines,
   mapInvoiceRowsToHistoryItems,
   loadRestaurantBillEditPrefs,
   type RestaurantBillEditPersistLine,
 } from "@/lib/restaurant-bill-edit";
-import { cartItemToKitchenKotLine } from "@/lib/restaurant-kot-line-build";
+import {
+  cartItemToKitchenKotLine,
+  restaurantBillLineKey,
+  restaurantCartBillLineKey,
+} from "@/lib/restaurant-kot-line-build";
 import {
   computeCartIngredientCost,
   computeInvoiceIngredientCost,
+  restoreStockForInvoiceLines,
   roundMoney,
   type RestaurantCartCostLine,
 } from "@/lib/restaurant-recipe-cost";
 import { dealCostLinesFromInvoiceMeta } from "@/lib/restaurant-deal-invoice-lines";
 import {
   buildDealReceiptIncludes,
-  dealMetaStringFromInvoiceLine,
   invoiceItemDisplayName,
   parseDealStockMeta,
   restaurantReceiptItemLabels,
-  splitDealMetaForInvoiceStorage,
 } from "@/lib/restaurant-deal-slots";
 import {
   cartDiscountableSubtotal,
@@ -120,39 +106,7 @@ import {
 } from "@/lib/restaurant-pos-customize";
 import { Flame9PosHeaderBrand } from "@/components/branding/Flame9PosHeaderBrand";
 import { isFlame9Brand } from "@/lib/deployment/flame9-brand";
-import { RestaurantDeskModuleTabs } from "@/components/restaurant/RestaurantDeskModuleTabs";
-import { useRestaurantShift } from "@/components/restaurant/RestaurantShiftContext";
-import {
-  RestaurantShiftGate,
-  requireOpenRestaurantShift,
-} from "@/components/restaurant/RestaurantShiftGate";
-import {
-  explainRestaurantKotError,
-  resolveLiveRegisterSessionId,
-} from "@/lib/restaurant-register-shift";
-import {
-  RestaurantPosInlineProductAdd,
-  RestaurantPosSearchQuickAdd,
-  type SearchQuickAddState,
-} from "@/components/restaurant/RestaurantPosQuickAdd";
 import { parseScaleBarcode } from "@/lib/pos/scaleBarcodeParser";
-import {
-  resolveRestaurantPosGuest,
-  kotGuestWarnings,
-  guestMetaForInvoiceDb,
-} from "@/lib/restaurant-pos-guest";
-import {
-  buildMenuSizesCatalog,
-  fetchRestaurantMenuSizesCatalog,
-  normalizeRestaurantMenuSizeRows,
-  queryShopMenuSizes,
-  RESTAURANT_MENU_SIZES_CHANGED_EVENT,
-  restaurantPosQuickTapCategory,
-  sealSizesCacheForProducts,
-  setRestaurantMenuSizesCatalogCache,
-  queryProductMenuSizes,
-} from "@/lib/restaurant-menu-sizes-catalog";
-import type { MenuSizePriceRow } from "@/lib/restaurant-deal-cost-lines";
 
 type RestTable = {
   id: string;
@@ -167,7 +121,7 @@ type RestTable = {
 type DBProduct = {
   id: string;
   name: string;
-  unit?: string | null;
+  unit: string | null;
   sale_price_single: number;
   purchase_price_single: number;
   current_stock: number;
@@ -177,7 +131,6 @@ type DBProduct = {
   is_ingredient?: boolean;
   not_discounted?: boolean;
   show_in_restaurant_pos?: boolean;
-  description?: string | null;
 };
 
 type Party = {
@@ -218,11 +171,9 @@ export default function RestaurantPOSPage() {
     useShop();
   const { t, language } = useLanguage();
   const supabase = createClient();
-  const { sessionId: registerSessionId } = useRestaurantShift();
   const searchParams = useSearchParams();
   const reservationDeepLinkRef = useRef(false);
-  const resumeDeepLinkRef = useRef(false);
-  const posCatalogLoadedRef = useRef(false);
+  const resumeDeepLinkRef = useRef<string | null>(null);
   const [resumeInvoiceId, setResumeInvoiceId] = useState<string | null>(null);
 
   const [mounted, setMounted] = useState(false);
@@ -240,23 +191,6 @@ export default function RestaurantPOSPage() {
   // Active View States
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
-  const menuSearchInputRef = useRef<HTMLInputElement>(null);
-  const [sizesCache, setSizesCache] = useState<Record<string, MenuSize[]>>({});
-  const [menuSizePriceRows, setMenuSizePriceRows] = useState<MenuSizePriceRow[]>([]);
-  const sizesCacheRef = useRef<Record<string, MenuSize[]>>({});
-  useEffect(() => {
-    sizesCacheRef.current = sizesCache;
-  }, [sizesCache]);
-  const [qtyActiveProductId, setQtyActiveProductId] = useState<string | null>(null);
-  const menuGridRef = useRef<HTMLDivElement>(null);
-  const [menuGridFocused, setMenuGridFocused] = useState(false);
-  const [focusedProductIndex, setFocusedProductIndex] = useState(0);
-  const [focusedSizeName, setFocusedSizeName] = useState<string | null>(null);
-  const [inlineSizeByProduct, setInlineSizeByProduct] = useState<Record<string, string>>({});
-  const [inlineQtyByProduct, setInlineQtyByProduct] = useState<Record<string, string>>({});
-  const [searchHighlightIndex, setSearchHighlightIndex] = useState(0);
-  const [searchQuickAdd, setSearchQuickAdd] = useState<SearchQuickAddState | null>(null);
-  const searchQuickAddOpenedAtRef = useRef(0);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>("all");
   const [selectedTable, setSelectedTable] = useState<RestTable | null>(null);
   const [posMode, setPosMode] = useState<"dining" | "takeaway" | "delivery">("dining");
@@ -264,8 +198,8 @@ export default function RestaurantPOSPage() {
   const [selectedWaiterId, setSelectedWaiterId] = useState<string>("");
   const [selectedRiderId, setSelectedRiderId] = useState<string>("");
 
-  /** Scale / weight barcode only — normal items use inline size + qty (no popup). */
-  const [scaleWeightProduct, setScaleWeightProduct] = useState<DBProduct | null>(null);
+  // Customization popup states
+  const [customizingProduct, setCustomizingProduct] = useState<DBProduct | null>(null);
   const [selectedVariation, setSelectedVariation] = useState<{ name: string; priceAdd: number }>({ name: "Medium", priceAdd: 0 });
   const [selectedAddOns, setSelectedAddOns] = useState<{ name: string; priceAdd: number }[]>([]);
   const [selectedCrust, setSelectedCrust] = useState<string>("Regular");
@@ -373,7 +307,6 @@ export default function RestaurantPOSPage() {
   const [orderSpecialInstructions, setOrderSpecialInstructions] = useState("");
   const [orderNumber, setOrderNumber] = useState<string | null>(null);
   const [printKitchenReceipt, setPrintKitchenReceipt] = useState(true);
-  const [showCustomerDetails, setShowCustomerDetails] = useState(false);
 
   const productCategoryById = useMemo(() => {
     const map = new Map<string, string>();
@@ -397,7 +330,6 @@ export default function RestaurantPOSPage() {
     }
   }, [receiptSettings.restaurantPrintKitchenOnKot]);
   const [leftPosTab, setLeftPosTab] = useState<"menu" | "deals" | "history">("menu");
-  const [dealsGridFocused, setDealsGridFocused] = useState(false);
   const [dealToConfigure, setDealToConfigure] = useState<RestaurantDeal | null>(null);
   const [recentOrders, setRecentOrders] = useState<any[]>([]);
   const [loadingRecentOrders, setLoadingRecentOrders] = useState(false);
@@ -433,7 +365,8 @@ export default function RestaurantPOSPage() {
   const [isPrintingKOT, setIsPrintingKOT] = useState(false);
   const [showMobileCart, setShowMobileCart] = useState(false);
 
-  const lineGroupKey = (item: CartItem) => posCartLineGroupKey(item);
+  const lineGroupKey = (item: CartItem) =>
+    `${item.productId}:${item.price}:${item.menuSizeId || ""}:${item.sizeLabel || ""}`;
 
   const mergeCartWithBaseline = (baseline: CartItem[], staging: CartItem[]): CartItem[] => {
     if (!staging.length) return baseline;
@@ -667,11 +600,9 @@ export default function RestaurantPOSPage() {
       };
     });
 
-  // Fetch catalog (tables, menu, staff) — use silent refresh after first load
-  const loadData = async (opts?: { silent?: boolean }) => {
-    if (!shopId) return;
-    const showBlockingLoader = !opts?.silent && !posCatalogLoadedRef.current;
-    if (showBlockingLoader) setLoading(true);
+  // Fetch initial data
+  const loadData = async () => {
+    setLoading(true);
     try {
       // Parallelize all 8 database fetches for Restaurant POS
       const [
@@ -682,8 +613,7 @@ export default function RestaurantPOSPage() {
         accountsRes,
         printRes,
         companyRes,
-        staffRes,
-        menuSizesRes,
+        staffRes
       ] = await Promise.all([
         // 1. Tables
         supabase
@@ -695,7 +625,7 @@ export default function RestaurantPOSPage() {
         // 2. Products (no kitchen_station_id - column may be missing until P1 SQL)
         supabase
           .from("products")
-          .select("id, name, unit, sale_price_single, purchase_price_single, current_stock, category_id, is_ingredient, kitchen_station_id, not_discounted, show_in_restaurant_pos, description")
+          .select("id, name, unit, sale_price_single, purchase_price_single, current_stock, category_id, is_ingredient, kitchen_station_id, not_discounted, show_in_restaurant_pos")
           .eq("shop_id", shopId)
           .order("name", { ascending: true }),
 
@@ -740,22 +670,20 @@ export default function RestaurantPOSPage() {
           .from("user_profiles")
           .select("id, name, role, phone, permissions")
           .eq("shop_id", shopId)
-          .order("name", { ascending: true }),
-
-        queryShopMenuSizes(supabase, shopId),
+          .order("name", { ascending: true })
       ]);
 
       const modifiers = await fetchRestaurantModifiers(supabase, shopId || "");
       setMenuModifiers(modifiers);
       const st = await fetchStations(supabase, shopId || "");
       setStations(st);
-      if (shopId) setOfflineQueueCount(loadOfflinePosOrderQueue(shopId).length);
+      if (shopId) setOfflineQueueCount(loadOfflineTakeawayQueue(shopId).length);
 
-      // Flush offline drafts when back online
+      // Flush offline takeaway drafts when back online
       if (typeof navigator !== "undefined" && navigator.onLine && shopId) {
-        const queued = loadOfflinePosOrderQueue(shopId);
+        const queued = loadOfflineTakeawayQueue(shopId);
         if (queued.length > 0) {
-          toast.message(`${queued.length} offline order draft(s) ready — sync when back online and staffed`);
+          toast.message(`${queued.length} offline takeaway draft(s) ready - open cart and process when staffed`);
         }
       }
 
@@ -781,21 +709,10 @@ export default function RestaurantPOSPage() {
       let productsData = productsRes.data;
       if (productsRes.error) {
         const msg = productsRes.error.message || "";
-        if (msg.includes("description")) {
+        if (msg.includes("not_discounted") || msg.includes("show_in_restaurant")) {
           const fallback = await supabase
             .from("products")
-            .select("id, name, unit, sale_price_single, purchase_price_single, current_stock, category_id, is_ingredient, kitchen_station_id, not_discounted, show_in_restaurant_pos")
-            .eq("shop_id", shopId)
-            .order("name", { ascending: true });
-          if (fallback.error) throw fallback.error;
-          productsData = (fallback.data || []).map((p: any) => ({
-            ...p,
-            description: null,
-          }));
-        } else if (msg.includes("not_discounted") || msg.includes("show_in_restaurant")) {
-          const fallback = await supabase
-            .from("products")
-            .select("id, name, unit, sale_price_single, purchase_price_single, current_stock, category_id, is_ingredient, kitchen_station_id, description")
+            .select("id, name, unit, sale_price_single, purchase_price_single, current_stock, category_id, is_ingredient, kitchen_station_id")
             .eq("shop_id", shopId)
             .order("name", { ascending: true });
           if (fallback.error) throw fallback.error;
@@ -816,28 +733,14 @@ export default function RestaurantPOSPage() {
           throw productsRes.error;
         }
       }
-      const menuProducts = (productsData || []).filter(
-        (p: any) =>
-          p.is_ingredient !== true &&
-          String(p.is_ingredient) !== "true" &&
-          p.show_in_restaurant_pos !== false
+      setProducts(
+        (productsData || []).filter(
+          (p: any) =>
+            p.is_ingredient !== true &&
+            String(p.is_ingredient) !== "true" &&
+            p.show_in_restaurant_pos !== false
+        )
       );
-      setProducts(menuProducts);
-
-      const menuProductIds = menuProducts.map((p: DBProduct) => p.id);
-      const catalog = menuSizesRes.error
-        ? buildMenuSizesCatalog([], menuProductIds)
-        : buildMenuSizesCatalog(menuSizesRes.data, menuProductIds);
-      if (shopId) setRestaurantMenuSizesCatalogCache(shopId, catalog);
-      setMenuSizePriceRows(catalog.priceRows);
-      setSizesCache((prev) => {
-        const next = sealSizesCacheForProducts(
-          menuProductIds,
-          { ...prev, ...catalog.byProductId }
-        );
-        sizesCacheRef.current = next;
-        return next;
-      });
 
       // --- Process Categories ---
       if (categoriesRes.error) throw categoriesRes.error;
@@ -879,48 +782,25 @@ export default function RestaurantPOSPage() {
       if (staffRes.error) throw staffRes.error;
       setStaff(staffRes.data || []);
 
-      posCatalogLoadedRef.current = true;
     } catch (err: any) {
       console.error("POS loadData:", err);
       toast.error("Failed to load POS details: " + err.message);
     } finally {
-      if (showBlockingLoader) setLoading(false);
+      setLoading(false);
     }
   };
-
-  const applyMenuSizesCatalogToPos = (productIds: string[], byProduct: Record<string, MenuSize[]>, priceRows: MenuSizePriceRow[]) => {
-    setMenuSizePriceRows(priceRows);
-    setSizesCache((prev) => {
-      const next = sealSizesCacheForProducts(productIds, { ...prev, ...byProduct });
-      sizesCacheRef.current = next;
-      return next;
-    });
-  };
-
-  useEffect(() => {
-    if (!shopId) return;
-    const onSizesChanged = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ shopId: string }>).detail;
-      if (detail?.shopId !== shopId) return;
-      void (async () => {
-        const ids = products.map((p) => p.id);
-        const { catalog } = await fetchRestaurantMenuSizesCatalog(supabase, shopId, {
-          bypassCache: true,
-          productIdsToSeal: ids,
-        });
-        applyMenuSizesCatalogToPos(ids, catalog.byProductId, catalog.priceRows);
-      })();
-    };
-    window.addEventListener(RESTAURANT_MENU_SIZES_CHANGED_EVENT, onSizesChanged);
-    return () => window.removeEventListener(RESTAURANT_MENU_SIZES_CHANGED_EVENT, onSizesChanged);
-  }, [shopId, supabase, products]);
 
   useEffect(() => {
     if (!shopId) return;
     loadData();
-
-    const refreshTables = () => {
-      void supabase
+    const tablesChannel = supabase
+      .channel("pos_restaurant_tables_changes")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "restaurant_tables", filter: `shop_id=eq.${shopId}` },
+        () => {
+          // Re-fetch tables list in background
+          supabase
             .from("restaurant_tables")
             .select("id, name, capacity, status, active_invoice_id")
             .eq("shop_id", shopId)
@@ -928,26 +808,14 @@ export default function RestaurantPOSPage() {
             .then(({ data }: any) => {
               if (data) setTables(data);
             });
-    };
-
-    if (shouldPollKitchenLive()) {
-      const timer = window.setInterval(refreshTables, KITCHEN_POLL_INTERVAL_MS);
-      return () => window.clearInterval(timer);
-    }
-
-    const tablesChannel = supabase
-      .channel("pos_restaurant_tables_changes")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "restaurant_tables", filter: `shop_id=eq.${shopId}` },
-        refreshTables
+        }
       )
       .subscribe();
 
     return () => {
       supabase.removeChannel(tablesChannel);
     };
-  }, [shopId, supabase]);
+  }, [shopId]);
 
   const mapInvoiceItemsToCart = React.useCallback(
     (
@@ -955,8 +823,21 @@ export default function RestaurantPOSPage() {
       dealNames: Record<string, string> = dealTitleById
     ): CartItem[] =>
       (invoiceItems || []).map((it: any, index: number) => {
-        const baseName = it.products?.name || "Unknown Item";
-        const dealMeta = dealMetaStringFromInvoiceLine(it.packing_name, it.custom_name) ?? undefined;
+        const prodMatch = it.product_id ? products.find((p) => p.id === it.product_id) : undefined;
+        const baseName =
+          (it.products?.name && it.products.name !== "Item"
+            ? it.products.name
+            : prodMatch?.name) ||
+          it.products?.name ||
+          "Unknown Item";
+        const purchasePrice = Number(
+          it.products?.purchase_price_single ?? prodMatch?.purchase_price_single ?? 0
+        );
+        const notDiscounted = Boolean(prodMatch?.not_discounted);
+        const dealMeta =
+          typeof it.packing_name === "string" && it.packing_name.includes("DEAL_ID:")
+            ? it.packing_name
+            : undefined;
         if (dealMeta) {
           const labels = restaurantReceiptItemLabels(
             baseName,
@@ -970,13 +851,14 @@ export default function RestaurantPOSPage() {
             productId: it.product_id,
             name: `🎯 ${labels.title}`,
             price: Number(it.unit_price),
-            purchasePrice: Number(it.products?.purchase_price_single || 0),
+            purchasePrice,
             quantity: Number(it.quantity),
             remarks: includes || "",
             sizeLabel: undefined,
             menuSizeId: it.menu_size_id || undefined,
             isDeal: true,
             dealMeta,
+            notDiscounted,
           };
         }
         const displayName = it.packing_name
@@ -987,17 +869,29 @@ export default function RestaurantPOSPage() {
           productId: it.product_id,
           name: displayName,
           price: Number(it.unit_price),
-          purchasePrice: Number(it.products?.purchase_price_single || 0),
+          purchasePrice,
           quantity: Number(it.quantity),
-          remarks: (it.custom_name || "").trim() || "",
+          remarks: "",
           sizeLabel: it.packing_name || undefined,
           menuSizeId: it.menu_size_id || undefined,
           isDeal: false,
           dealMeta: undefined,
+          notDiscounted,
         };
       }),
-    [dealTitleById]
+    [dealTitleById, products]
   );
+
+  const cartDiffersFromBaseline = (live: CartItem[], baseline: CartItem[]) => {
+    if (live.length !== baseline.length) return true;
+    const keys = new Set([...live, ...baseline].map(lineGroupKey));
+    for (const key of keys) {
+      const qty = (rows: CartItem[]) =>
+        rows.filter((i) => lineGroupKey(i) === key).reduce((s, i) => s + i.quantity, 0);
+      if (qty(live) !== qty(baseline)) return true;
+    }
+    return false;
+  };
 
   const commitCartBaseline = (source?: CartItem[]) => {
     const snapSource = source ?? cart;
@@ -1037,47 +931,79 @@ export default function RestaurantPOSPage() {
     setCartEpoch((n) => n + 1);
   };
 
+  const fetchInvoiceCartSnapshot = async (
+    invoiceId: string
+  ): Promise<{
+    items: any[] | null;
+    meta?: { restaurant_order_status?: string | null; order_number?: string | null };
+  } | null> => {
+    try {
+      const { data: invData, error } = await supabase
+        .from("invoices")
+        .select(
+          `
+          restaurant_order_status,
+          order_number,
+          invoice_items (
+            id,
+            product_id,
+            quantity,
+            unit_price,
+            packing_name,
+            menu_size_id,
+            products ( name, purchase_price_single )
+          )
+        `
+        )
+        .eq("id", invoiceId)
+        .maybeSingle();
+
+      if (!error && invData && Array.isArray(invData.invoice_items)) {
+        return {
+          items: invData.invoice_items,
+          meta: invData,
+        };
+      }
+    } catch (err: unknown) {
+      console.warn("fetchInvoiceCartSnapshot nested:", err);
+    }
+
+    try {
+      const [{ data: items, error: itemsErr }, { data: invMeta }] = await Promise.all([
+        supabase
+          .from("invoice_items")
+          .select(
+            "id, product_id, quantity, unit_price, packing_name, custom_name, menu_size_id, products ( name, purchase_price_single )"
+          )
+          .eq("invoice_id", invoiceId),
+        supabase
+          .from("invoices")
+          .select("restaurant_order_status, order_number")
+          .eq("id", invoiceId)
+          .maybeSingle(),
+      ]);
+      if (!itemsErr && items) {
+        return { items, meta: invMeta || undefined };
+      }
+    } catch (err: unknown) {
+      console.warn("fetchInvoiceCartSnapshot fallback:", err);
+    }
+    return null;
+  };
+
   /** Reload kitchen baseline. Never wipe a bill that is open for edit. */
   const refreshCartFromInvoice = async (invoiceId: string) => {
     if (resumeInvoiceId && resumeInvoiceId === invoiceId) return;
-    const stagingHasUnsavedEdits =
-      cart.length > 0 && posCartDiffersFromBaseline(cart, dbItems);
-    const snap = await fetchInvoiceCartSnapshot(supabase, invoiceId);
+    const snap = await fetchInvoiceCartSnapshot(invoiceId);
     if (snap?.items) {
-      const loadedCart = mapInvoiceItemsToCart(snap.items);
-      const snapshot = JSON.parse(JSON.stringify(loadedCart)) as CartItem[];
-      if (!stagingHasUnsavedEdits) {
-        if (!posCartDiffersFromBaseline(snapshot, dbItems)) {
-          if (snap.meta?.restaurant_order_status) {
-            setCurrentOrderStatus(
-              normalizeOrderStatus(snap.meta.restaurant_order_status) || "pending"
-            );
-          }
-          if (snap.meta?.order_number) setOrderNumber(snap.meta.order_number);
-          return;
-        }
-        setDbItems(snapshot);
-        if (snap.meta?.restaurant_order_status) {
-          setCurrentOrderStatus(
-            normalizeOrderStatus(snap.meta.restaurant_order_status) || "pending"
-          );
-        }
-        if (snap.meta?.order_number) setOrderNumber(snap.meta.order_number);
-        return;
-      }
       applyBaselineFromInvoiceRows(snap.items, snap.meta);
       return;
     }
-    if (!stagingHasUnsavedEdits && cart.length === 0) {
-      commitCartBaseline();
-    }
+    commitCartBaseline();
   };
 
-  /** Instant UI: empty staging cart so counter can start the next add immediately. */
-  const applyLocalCartResetAfterKot = (
-    activeInvoiceId: string,
-    localBaseline?: CartItem[]
-  ) => {
+  /** After KOT print: clear staging cart; bill stays on table / billing desk. */
+  const clearCartAfterKot = async (activeInvoiceId: string, localBaseline?: CartItem[]) => {
     setResumeInvoiceId(null);
 
     const immediate: CartItem[] =
@@ -1094,27 +1020,25 @@ export default function RestaurantPOSPage() {
     if (posMode !== "delivery") setDeliveryFee(0);
     setStagingCogs(0);
     setBaselineCogs(0);
+    setCartEpoch((n) => n + 1);
 
     if (immediate.length > 0) {
       setDbItems(JSON.parse(JSON.stringify(immediate)) as CartItem[]);
-    } else {
-      setDbItems([]);
+      setCartEpoch((n) => n + 1);
     }
-    setCartEpoch((n) => n + 1);
 
-    if (posMode !== "dining" && activeInvoiceId) {
-      setTakeawayInvoiceId(activeInvoiceId);
-    }
-    if (posMode === "dining" && selectedTable && activeInvoiceId) {
-      setSelectedTable({ ...selectedTable, active_invoice_id: activeInvoiceId });
-    }
-  };
-
-  const reconcileCartAfterKotFromServer = async (activeInvoiceId: string) => {
-    const snap = await fetchInvoiceCartSnapshot(supabase, activeInvoiceId);
+    const snap = await fetchInvoiceCartSnapshot(activeInvoiceId);
     if (snap?.items?.length) {
       applyBaselineFromInvoiceRows(snap.items, snap.meta);
+    } else if (immediate.length > 0) {
+      setCart([]);
+      setDbItems(JSON.parse(JSON.stringify(immediate)) as CartItem[]);
+      setCartEpoch((n) => n + 1);
+    } else {
+      setDbItems([]);
+      setCartEpoch((n) => n + 1);
     }
+
     try {
       const { data: invRow } = await supabase
         .from("invoices")
@@ -1132,12 +1056,18 @@ export default function RestaurantPOSPage() {
     } catch {
       /* non-fatal */
     }
+
+    if (posMode !== "dining" && activeInvoiceId) {
+      setTakeawayInvoiceId(activeInvoiceId);
+    }
+    if (posMode === "dining" && selectedTable && activeInvoiceId) {
+      setSelectedTable({ ...selectedTable, active_invoice_id: activeInvoiceId });
+    }
     setCartEpoch((n) => n + 1);
   };
 
   const syncDraftInvoiceFromCart = async (
-    activeInvoiceId: string,
-    opts?: { deferCogsRefresh?: boolean }
+    activeInvoiceId: string
   ): Promise<{ versionSaved: boolean; revisionCount?: number }> => {
     const { data: prevInv } = await supabase
       .from("invoices")
@@ -1172,17 +1102,14 @@ export default function RestaurantPOSPage() {
         ? prevStatus
         : "pending";
 
-    const guestDb = guestDbFieldsForInvoice();
     const metaPatch = {
       discount_percentage: discountPercent,
-      customer_name: guestDb.customer_name,
-      customer_phone: guestDb.customer_phone,
-      customer_address: guestDb.customer_address,
+      customer_name: customerName || null,
+      customer_phone: customerPhone || null,
+      customer_address: customerAddress || null,
       delivery_fee: posMode === "delivery" ? deliveryFee : 0,
       additional_charges: additionalCharges + tipAmount,
-      special_instructions: orderSpecialInstructions.trim() || null,
-      service_type: posMode,
-      table_id: posMode === "dining" && selectedTable ? selectedTable.id : null,
+      special_instructions: orderSpecialInstructions || null,
       waiter_id: posMode === "dining" ? selectedWaiterId || null : null,
       rider_id: posMode === "delivery" ? selectedRiderId || null : null,
     };
@@ -1197,7 +1124,6 @@ export default function RestaurantPOSPage() {
         editedBy: userName ?? undefined,
         nextOrderStatus: nextStatus ?? undefined,
         clearBillPrintedAt: wasPostPrint,
-        skipCogsRefresh: opts?.deferCogsRefresh === true,
       });
       await supabase.from("invoices").update(metaPatch).eq("id", activeInvoiceId);
       setCurrentOrderStatus(nextStatus);
@@ -1207,10 +1133,24 @@ export default function RestaurantPOSPage() {
       };
     }
 
+    if (prevInv?.stock_deducted && previousLines.length) {
+      await restoreStockForInvoiceLines(
+        supabase,
+        invoiceLinesForCost(
+          previousLines.map((it) => ({
+            product_id: it.product_id,
+            quantity: it.quantity,
+            packing_name: it.packing_name,
+            menu_size_id: it.menu_size_id,
+          }))
+        )
+      );
+    }
+
     await supabase.from("invoice_items").delete().eq("invoice_id", activeInvoiceId);
     const invoiceItems = mapCartToInvoiceRows(activeInvoiceId, billingCart);
     if (invoiceItems.length) {
-      await insertInvoiceItemsResilient(supabase, invoiceItems as Record<string, unknown>[]);
+      await supabase.from("invoice_items").insert(invoiceItems);
     }
 
     await supabase
@@ -1221,28 +1161,24 @@ export default function RestaurantPOSPage() {
         discount: effectiveDiscount,
         tax_rate: taxRate,
         restaurant_order_status: nextStatus,
-        stock_deducted: false,
         ...(wasPostPrint ? { bill_printed_at: null } : {}),
         ...metaPatch,
       })
       .eq("id", activeInvoiceId);
 
-    if (!opts?.deferCogsRefresh) {
-      await applyRestaurantOrderCostAndStock(
-        supabase,
-        activeInvoiceId,
-        invoiceLinesForCost(
-          invoiceItems.map((it) => ({
-            product_id: it.product_id,
-            quantity: it.quantity,
-            packing_name: it.packing_name,
-            menu_size_id: it.menu_size_id,
-            custom_name: (it as { custom_name?: string | null }).custom_name,
-          }))
-        ),
-        netTotal
-      );
-    }
+    await applyRestaurantOrderCostAndStock(
+      supabase,
+      activeInvoiceId,
+      invoiceLinesForCost(
+        invoiceItems.map((it) => ({
+          product_id: it.product_id,
+          quantity: it.quantity,
+          packing_name: it.packing_name,
+          menu_size_id: it.menu_size_id,
+        }))
+      ),
+      netTotal
+    );
     setCurrentOrderStatus(nextStatus);
     return { versionSaved: false };
   };
@@ -1253,7 +1189,7 @@ export default function RestaurantPOSPage() {
     const timer = setInterval(() => {
       if (isSubmittingKOT) return;
       if (cart.length === 0) return;
-      if (posCartDiffersFromBaseline(cart, dbItems)) return;
+      if (cartDiffersFromBaseline(cart, dbItems)) return;
       void refreshCartFromInvoice(invoiceId);
     }, 10000);
     return () => clearInterval(timer);
@@ -1400,11 +1336,24 @@ export default function RestaurantPOSPage() {
         return;
       }
 
+      let invoiceItems = inv.invoice_items;
+      if (!invoiceItems || !Array.isArray(invoiceItems) || invoiceItems.length === 0) {
+        const { data: directItems } = await supabase
+          .from("invoice_items")
+          .select(
+            "id, product_id, quantity, unit_price, packing_name, custom_name, menu_size_id, products ( name, purchase_price_single )"
+          )
+          .eq("invoice_id", invoiceId);
+        if (directItems && directItems.length > 0) {
+          invoiceItems = directItems;
+        }
+      }
+
       const service = (inv.service_type || "takeaway") as "dining" | "takeaway" | "delivery";
       setPosMode(service);
       setResumeInvoiceId(invoiceId);
 
-      const loadedCart = mapInvoiceItemsToCart(inv.invoice_items);
+      const loadedCart = mapInvoiceItemsToCart(invoiceItems);
       const baseline = JSON.parse(JSON.stringify(loadedCart)) as CartItem[];
 
       if (service === "dining") {
@@ -1438,8 +1387,8 @@ export default function RestaurantPOSPage() {
 
       toast.success(
         language === "en"
-          ? "Bill loaded - change cart like a new order, then Send KOT to save edit + version."
-          : "بل لوڈ - کارٹ بدلیں، پھر Send KOT (ورژن + pending)۔"
+          ? "Bill loaded for editing - adjust items/quantities, then Save Bill or Send KOT."
+          : "بل ایڈٹ کے لیے لوڈ ہو گیا - آئٹمز تبدیل کر کے Save Bill یا Send KOT دبائیں۔"
       );
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -1447,11 +1396,55 @@ export default function RestaurantPOSPage() {
     }
   };
 
+  const handleDirectSaveBillEdit = async () => {
+    if (!resumeInvoiceId || !shopId) return;
+    setIsSubmittingKOT(true);
+    try {
+      const syncMeta = await syncDraftInvoiceFromCart(resumeInvoiceId);
+      toast.success(
+        syncMeta.versionSaved
+          ? language === "en"
+            ? `Bill updated · revision v${syncMeta.revisionCount ?? 1} saved.`
+            : `بل اپڈیٹ ہو گیا · ورژن v${syncMeta.revisionCount ?? 1} محفوظ۔`
+          : language === "en"
+            ? "Bill updated successfully."
+            : "بل کامیابی سے اپڈیٹ ہو گیا۔"
+      );
+      const snap = await fetchInvoiceCartSnapshot(resumeInvoiceId);
+      if (snap?.items?.length) {
+        const freshCart = mapInvoiceItemsToCart(snap.items);
+        setCart(freshCart);
+        setDbItems(JSON.parse(JSON.stringify(freshCart)));
+      }
+      setCartEpoch((n) => n + 1);
+      void loadRecentOrders();
+    } catch (err: any) {
+      toast.error("Failed to save bill edit: " + (err.message || String(err)));
+    } finally {
+      setIsSubmittingKOT(false);
+    }
+  };
+
+  const handleCancelBillEdit = () => {
+    setResumeInvoiceId(null);
+    setCart([]);
+    setDbItems([]);
+    setSelectedTable(null);
+    setTakeawayInvoiceId(null);
+    setCurrentOrderStatus(null);
+    setCustomerName("");
+    setCustomerPhone("");
+    setCustomerAddress("");
+    setOrderNumber(null);
+    toast.info(language === "en" ? "Bill edit cancelled." : "بل ایڈٹ منسوخ کر دیا گیا۔");
+  };
+
   useEffect(() => {
     if (!shopId || loading) return;
     const invId = searchParams.get("resumeInvoice");
-    if (!invId || resumeDeepLinkRef.current) return;
-    resumeDeepLinkRef.current = true;
+    if (!invId) return;
+    if (resumeDeepLinkRef.current === invId) return;
+    resumeDeepLinkRef.current = invId;
     void loadInvoiceIntoPosForEdit(invId);
   }, [shopId, loading, tables, searchParams]);
 
@@ -1485,10 +1478,8 @@ export default function RestaurantPOSPage() {
     displayName: string,
     customPrice: number,
     remarks: string,
-    meta?: { sizeLabel?: string; menuSizeId?: string | null; crust?: string; addOns?: CartAddOnLine[] },
-    quantity = 1
+    meta?: { sizeLabel?: string; menuSizeId?: string | null; crust?: string; addOns?: CartAddOnLine[] }
   ) => {
-    const qty = Math.max(1, Math.floor(quantity) || 1);
     setCart(prev => {
       const uniqueId = `${product.id}-${Date.now()}`;
       return [...prev, {
@@ -1497,7 +1488,7 @@ export default function RestaurantPOSPage() {
         name: displayName,
         price: customPrice,
         purchasePrice: product.purchase_price_single,
-        quantity: qty,
+        quantity: 1,
         remarks: remarks,
         sizeLabel: meta?.sizeLabel,
         menuSizeId: meta?.menuSizeId,
@@ -1509,210 +1500,51 @@ export default function RestaurantPOSPage() {
   };
 
   const mapCartToInvoiceRows = (invoiceId: string, items: CartItem[] = cart) =>
-    items.map((item) => {
-      if (item.isDeal && item.dealMeta) {
-        const split = splitDealMetaForInvoiceStorage(item.dealMeta);
-        const title = item.name.replace(/^\s*🎯\s*/, "").trim() || null;
-        return {
-          invoice_id: invoiceId,
-          product_id: item.productId,
-          quantity: item.quantity,
-          unit_price: item.price,
-          subtotal: item.price * item.quantity,
-          packing_name: split.packing_name,
-          menu_size_id: null,
-          custom_name: split.custom_name || title,
-        };
-      }
-      return {
-        invoice_id: invoiceId,
-        product_id: item.productId,
-        quantity: item.quantity,
-        unit_price: item.price,
-        subtotal: item.price * item.quantity,
-        packing_name: item.sizeLabel || null,
-        menu_size_id: item.menuSizeId || null,
-        custom_name: item.remarks?.trim() || null,
-      };
-    });
+    items.map((item) => ({
+      invoice_id: invoiceId,
+      product_id: item.productId,
+      quantity: item.quantity,
+      unit_price: item.price,
+      subtotal: item.price * item.quantity,
+      packing_name: item.dealMeta || item.sizeLabel || null,
+      menu_size_id: item.menuSizeId || null,
+      custom_name: item.isDeal
+        ? item.name.replace(/^\s*🎯\s*/, "").trim() || null
+        : null,
+    }));
 
-  const focusMenuSearch = () => {
-    requestAnimationFrame(() => menuSearchInputRef.current?.focus());
-  };
-
-  const isQuickTapProduct = (product: DBProduct) => {
-    const cat =
-      categories.find((c) => c.id === product.category_id)?.name || "";
-    return restaurantPosQuickTapCategory(cat);
-  };
-
-  const fetchSizesForProduct = async (productId: string): Promise<MenuSize[]> => {
-    const hit = sizesCacheRef.current[productId];
-    if (hit !== undefined) return hit;
-    if (!shopId) {
-      setSizesCache((prev) => {
-        const next = { ...prev, [productId]: [] };
-        sizesCacheRef.current = next;
-        return next;
-      });
-      return [];
-    }
-    try {
-      const { data: sizes } = await queryProductMenuSizes(supabase, shopId, productId);
-      const sizeList = normalizeRestaurantMenuSizeRows(sizes);
-      setSizesCache((prev) => {
-        const next = { ...prev, [productId]: sizeList };
-        sizesCacheRef.current = next;
-        return next;
-      });
-      return sizeList;
-    } catch (e) {
-      console.warn("fetchSizesForProduct", productId, e);
-      setSizesCache((prev) => {
-        const next = { ...prev, [productId]: [] };
-        sizesCacheRef.current = next;
-        return next;
-      });
-      return [];
-    }
-  };
-
-  const commitPosMenuLine = (
-    product: DBProduct,
-    sizes: MenuSize[],
-    sizeName: string,
-    qtyInput: string | number
-  ) => {
-    const quantity = Math.max(1, parseInt(String(qtyInput), 10) || 1);
-    const unitBase = unitSalePriceForVariation(product, sizes, sizeName);
-    const fullName =
-      sizes.length > 0
-        ? buildCustomizedLineName(product.name, sizeName, "Regular")
-        : product.name;
-    const varOpt =
-      variationOptionsForPos(product, sizes).find((o) => o.name === sizeName) ||
-      variationOptionsForPos(product, sizes)[0];
-    const matchedSize = sizes.find((s) => s.size_name === sizeName) || sizes[0];
-    addCustomizedToCart(
-      product,
-      fullName,
-      unitBase,
-      "",
-      {
-        sizeLabel: sizes.length > 0 ? sizeName : undefined,
-        menuSizeId:
-          sizes.length > 0 ? varOpt?.menuSizeId ?? matchedSize?.id ?? null : null,
-        crust: "Regular",
-      },
-      quantity
-    );
-    setQtyActiveProductId(null);
-    setSearchQuickAdd(null);
-    setSearchQuery("");
-    setSearchHighlightIndex(0);
-    focusMenuSearch();
-  };
-
-  const finishSearchQuickAdd = () => {
-    if (!searchQuickAdd) return;
-    const hasSizes = (searchQuickAdd.sizes?.length ?? 0) > 0;
-    if (hasSizes && !searchQuickAdd.sizeConfirmed) {
-      toast.message(
-        language === "en"
-          ? "Confirm size first (↑↓ + Enter or click a size)."
-          : "پہلے سائز کنفرم کریں۔"
-      );
-      return;
-    }
-    const variations = variationOptionsForPos(
-      searchQuickAdd.product,
-      searchQuickAdd.sizes
-    );
-    const sel = variations[searchQuickAdd.sizeIndex] || variations[0];
-    commitPosMenuLine(
-      searchQuickAdd.product as DBProduct,
-      searchQuickAdd.sizes,
-      sel.name,
-      searchQuickAdd.qtyText || "1"
-    );
-  };
-
-  const onMenuSizePick = (product: DBProduct, sizes: MenuSize[], sizeName: string) => {
-    setQtyActiveProductId(product.id);
-    setInlineSizeByProduct((prev) => ({ ...prev, [product.id]: sizeName }));
-    setInlineQtyByProduct((prev) => ({ ...prev, [product.id]: prev[product.id] || "1" }));
-    setFocusedSizeName(sizeName);
-  };
-
-  const quickAddProduct = async (product: DBProduct) => {
-    if (isQuickTapProduct(product)) {
+  const handleProductClick = async (product: DBProduct) => {
+    const isBeverageOrDessert = categories.find(c => c.id === product.category_id)?.name.toLowerCase().includes("bever") ||
+                               categories.find(c => c.id === product.category_id)?.name.toLowerCase().includes("dess");
+    if (isBeverageOrDessert) {
       addToCart(product);
-      focusMenuSearch();
       return;
     }
-    const sizes = await fetchSizesForProduct(product.id);
-    if (!sizes.length) {
-      addToCart(product);
-      focusMenuSearch();
-      return;
+    setCustomizingProduct(product);
+    setSpecialInstructions("");
+    setSelectedAddOns([]);
+    setSelectedCrust("Regular");
+    setWeightKg(1);
+    const { data: sizes } = await supabase
+      .from("restaurant_menu_sizes")
+      .select("id, product_id, size_name, price, is_available, crust_options, variant_label, sort_order")
+      .eq("shop_id", shopId!)
+      .eq("product_id", product.id)
+      .eq("is_available", true)
+      .order("sort_order", { ascending: true });
+    const sizeList = (sizes || []) as MenuSize[];
+    if (sizeList.length > 0) {
+      setProductSizes(sizeList);
+      const def = resolveDefaultVariation(product, sizeList);
+      setSelectedVariation(def);
+      const matchedSize =
+        sizeList.find((s) => s.size_name === def.name) || sizeList[0];
+      const crusts = parseCrustOptions((matchedSize as any).crust_options);
+      setSelectedCrust(crusts[0] || "Regular");
+    } else {
+      setProductSizes([]);
+      setSelectedVariation(resolveDefaultVariation(product, null));
     }
-    setQtyActiveProductId(null);
-    setInlineSizeByProduct((prev) => {
-      const next = { ...prev };
-      delete next[product.id];
-      return next;
-    });
-    toast.message(
-      language === "en"
-        ? "Pick a size on the dish card first, then quantity."
-        : "پہلے سائز منتخب کریں، پھر مقدار۔"
-    );
-    focusMenuSearch();
-  };
-
-  const startSearchQuickAdd = async (product: DBProduct) => {
-    const cached = sizesCacheRef.current[product.id];
-    setSearchQuickAdd({
-      product,
-      sizes: cached ?? [],
-      step: "size",
-      sizeIndex: 0,
-      qtyText: "1",
-      loadingSizes: cached === undefined,
-      sizeConfirmed: false,
-    });
-    const sizes = await fetchSizesForProduct(product.id);
-    const hasDbSizes = sizes.length > 0;
-    const variations = variationOptionsForPos(product, sizes);
-
-    if (!hasDbSizes && isQuickTapProduct(product)) {
-      addToCart(product);
-      setSearchQuickAdd(null);
-      setSearchQuery("");
-      focusMenuSearch();
-      return;
-    }
-    if (!hasDbSizes && variations.length <= 1) {
-      addToCart(product);
-      setSearchQuickAdd(null);
-      setSearchQuery("");
-      focusMenuSearch();
-      return;
-    }
-
-    setSearchQuickAdd({
-      product,
-      sizes,
-      step: hasDbSizes ? "size" : "qty",
-      sizeIndex: 0,
-      qtyText: "1",
-      loadingSizes: false,
-      sizeConfirmed: !hasDbSizes,
-    });
-    if (hasDbSizes) {
-      searchQuickAddOpenedAtRef.current = Date.now();
-    }
-    focusMenuSearch();
   };
 
   const callWaiterForTable = async (table: RestTable) => {
@@ -1774,9 +1606,6 @@ export default function RestaurantPOSPage() {
       toast.error("Cannot process restaurant orders in a closed fiscal period!");
       return;
     }
-    if (!requireOpenRestaurantShift(registerSessionId, language === "en")) {
-      return;
-    }
 
     if (cart.length === 0) {
       toast.error("Cart is empty!");
@@ -1791,21 +1620,33 @@ export default function RestaurantPOSPage() {
       );
     }
 
-    const guestForKot = resolvedGuestForInvoice();
-    const guestDbForKot = guestDbFieldsForInvoice();
-    const guestTips = kotGuestWarnings(posMode, guestForKot);
+    if (posMode === "delivery") {
+      if (!customerPhone.trim()) {
+        toast.error("Delivery requires a customer phone number.");
+        return;
+      }
+      if (!customerAddress.trim()) {
+        toast.error("Delivery requires an address.");
+        return;
+      }
+      if (!selectedRiderId) {
+        toast.message("No rider assigned yet", {
+          description: "KOT can go to kitchen - assign a rider before taking payment.",
+        });
+      }
+    }
 
-    // Offline: queue order locally (all modes). KOT/stock run when back online.
+    if (posMode === "takeaway" && !customerName.trim() && !customerPhone.trim()) {
+      toast.message("Tip: add name or phone for takeaway pickup calls.");
+    }
+
+    // Phase 3 (RST-05): restaurant KOT is online-only for dining/delivery; takeaway can queue offline
     if (typeof navigator !== "undefined" && !navigator.onLine) {
-      if (shopId) {
-        saveOfflinePosOrderDraft({
+      if (posMode === "takeaway" && shopId) {
+        saveOfflineTakeawayDraft({
           id: crypto.randomUUID(),
           shopId,
           createdAt: new Date().toISOString(),
-          posMode,
-          tableId: posMode === "dining" ? selectedTable?.id || null : null,
-          waiterId: posMode === "dining" ? selectedWaiterId || null : null,
-          riderId: posMode === "delivery" ? selectedRiderId || null : null,
           customerName,
           customerPhone,
           cart: cart.map((c) => ({
@@ -1817,12 +1658,14 @@ export default function RestaurantPOSPage() {
           })),
           notes: orderSpecialInstructions,
         });
-        setOfflineQueueCount(loadOfflinePosOrderQueue(shopId).length);
-        toast.success("Order saved offline — KOT will print when you're back online");
+        setOfflineQueueCount(loadOfflineTakeawayQueue(shopId).length);
+        toast.success("Takeaway saved offline - will sync when online");
         setCart([]);
         return;
       }
-      toast.error("Kitchen orders require internet.");
+      toast.error("Kitchen orders require internet.", {
+        description: "Offline restaurant POS is blocked so KOT/stock stay accurate.",
+      });
       return;
     }
 
@@ -1852,64 +1695,76 @@ export default function RestaurantPOSPage() {
         }
       }
 
-      const cartDirty = posCartNeedsKotSend(billingCart, dbItems);
+      // 1. Compute incremental KOT items
+      const kotItems = cart.map((item) => {
+        const dbQty =
+          dbItems.find((d) => d.cartItemId === item.cartItemId)?.quantity ??
+          dbItems
+            .filter(
+              (d) =>
+                d.productId === item.productId &&
+                d.price === item.price &&
+                (d.menuSizeId || null) === (item.menuSizeId || null)
+            )
+            .reduce((sum, d) => sum + d.quantity, 0);
+        const diffQty = item.quantity - dbQty;
+        if (diffQty > 0) {
+          return cartItemToKitchenKotLine(item, diffQty, {
+            dealTitleById,
+            category_id:
+              products.find((p) => p.id === item.productId)?.category_id ?? null,
+          });
+        }
+        return null;
+      }).filter(Boolean) as any[];
+
+      const cartDirty = cartDiffersFromBaseline(cart, dbItems);
       const billEditPrefs = loadRestaurantBillEditPrefs(shopId);
       const prevForKot = mapInvoiceRowsToHistoryItems(cartToEditLines(dbItems));
       const nextForKot = mapInvoiceRowsToHistoryItems(cartToEditLines(billingCart));
       const kotChanges = computeRestaurantBillChanges(prevForKot, nextForKot);
-      let resendKitchenOnly = false;
-      if (activeInvoiceId && !cartDirty && kotChanges.length === 0) {
-        const kotCount = await countKitchenTicketsForInvoice(supabase, activeInvoiceId);
-        resendKitchenOnly = kotCount === 0;
-      }
-      if (!cartDirty && kotChanges.length === 0 && !resendKitchenOnly) {
-        toast.info(
-          language === "en"
-            ? "No new items, qty, or remarks since last KOT."
-            : "آخری KOT کے بعد کوئی تبدیلی نہیں۔"
-        );
+      const kitchenDelta = computeKitchenDispatchDelta(prevForKot, nextForKot);
+      if (kotItems.length === 0 && !cartDirty) {
+        toast.info("No new items or quantities added since last KOT.");
         setIsSubmittingKOT(false);
         return;
       }
 
-      let kotBillingCart = billingCart;
-      if (resendKitchenOnly && kotBillingCart.length === 0 && activeInvoiceId) {
-        const snap = await fetchInvoiceCartSnapshot(supabase, activeInvoiceId);
-        if (snap?.items?.length) {
-          kotBillingCart = mapInvoiceItemsToCart(snap.items);
-        }
-      }
-
-      const baselineForKot = JSON.parse(JSON.stringify(kotBillingCart)) as CartItem[];
+      const baselineForKot = JSON.parse(JSON.stringify(billingCart)) as CartItem[];
 
       // 2. Create Draft Invoice if Dining/Takeaway and not already created
       if (!activeInvoiceId) {
         const dailyNum = await generateDailyOrderNumber(supabase, shopId!);
-        const liveShiftId = await resolveLiveRegisterSessionId(supabase, registerSessionId);
-        const newInv = await insertRestaurantDraftInvoiceResilient(supabase, {
-          shop_id: shopId,
-          party_id: selectedCustomerId === "walkin" ? null : selectedCustomerId,
-          total_amount: netTotal,
-          tax_rate: taxRate,
-          tax_amount: taxAmount,
-          discount: effectiveDiscount,
-          discount_percentage: discountPercent,
-          paid_amount: 0,
-          payment_mode: "cash",
-          waiter_id: posMode === "dining" ? selectedWaiterId || null : null,
-          rider_id: posMode === "delivery" ? selectedRiderId || null : null,
-          service_type: posMode,
-          table_id: posMode === "dining" && selectedTable ? selectedTable.id : null,
-          restaurant_order_status: "pending",
-          order_number: dailyNum,
-          customer_name: guestDbForKot.customer_name,
-          customer_phone: guestDbForKot.customer_phone,
-          customer_address: guestDbForKot.customer_address,
-          delivery_fee: posMode === "delivery" ? deliveryFee : 0,
-          additional_charges: additionalCharges + tipAmount,
-          special_instructions: orderSpecialInstructions || null,
-          register_session_id: liveShiftId,
-        });
+        const { data: newInv, error: invErr } = await supabase
+          .from("invoices")
+          .insert({
+            shop_id: shopId,
+            party_id: selectedCustomerId === "walkin" ? null : selectedCustomerId,
+            total_amount: netTotal,
+            tax_rate: taxRate,
+            tax_amount: taxAmount,
+            discount: effectiveDiscount,
+            discount_percentage: discountPercent,
+            status: "draft",
+            paid_amount: 0,
+            payment_mode: "cash",
+            waiter_id: posMode === "dining" ? selectedWaiterId || null : null,
+            rider_id: posMode === "delivery" ? selectedRiderId || null : null,
+            service_type: posMode,
+            table_id: posMode === "dining" && selectedTable ? selectedTable.id : null,
+            restaurant_order_status: "pending",
+            order_number: dailyNum,
+            customer_name: customerName || null,
+            customer_phone: customerPhone || null,
+            customer_address: customerAddress || null,
+            delivery_fee: posMode === "delivery" ? deliveryFee : 0,
+            additional_charges: additionalCharges + tipAmount,
+            special_instructions: orderSpecialInstructions || null,
+          })
+          .select()
+          .single();
+
+        if (invErr) throw invErr;
         activeInvoiceId = newInv.id;
         kotPrintOrderNumber = dailyNum;
         setOrderNumber(dailyNum);
@@ -1931,58 +1786,31 @@ export default function RestaurantPOSPage() {
         }
       }
 
-      setCurrentOrderStatus("pending");
+      if (kotItems.length > 0) {
+        const firstProduct = products.find((p) => p.id === kotItems[0]?.product_id);
+        const stationId = firstProduct?.kitchen_station_id || kdsStationPref || null;
+        const hub = stations.find((s) => s.id === stationId)?.kitchen_hub || null;
 
-      let syncMeta: { versionSaved: boolean; revisionCount?: number } = { versionSaved: false };
-      if (activeInvoiceId && !resendKitchenOnly) {
-        syncMeta = await syncDraftInvoiceFromCart(activeInvoiceId, {
-          deferCogsRefresh: true,
+        await dispatchKitchenTicket(supabase, {
+          shopId: shopId!,
+          invoiceId: activeInvoiceId!,
+          tableId: selectedTable?.id || null,
+          waiterId: selectedWaiterId ? selectedWaiterId : null,
+          lines: kotItems.map((it) => ({
+            product_id: it.product_id,
+            quantity: it.quantity,
+            remarks: it.remarks,
+          })),
+          stationId,
+          kitchenHub: hub,
         });
       }
 
-      const stationIdForKot = (() => {
-        const seed = billingCart[0]?.productId;
-        const firstProduct = seed ? products.find((p) => p.id === seed) : undefined;
-        return firstProduct?.kitchen_station_id || kdsStationPref || null;
-      })();
-      const hubForKot = stations.find((s) => s.id === stationIdForKot)?.kitchen_hub || null;
+      setCurrentOrderStatus("pending");
 
-      const kotLinesForKitchen = kotBillingCart.map((c) =>
-        cartItemToKitchenKotLine(c, c.quantity, {
-          dealTitleById,
-          category_id: productCategoryById.get(c.productId) ?? null,
-          productDescription:
-            products.find((p) => p.id === c.productId)?.description ?? null,
-        })
-      );
-
-      let kotQueued = false;
+      let syncMeta: { versionSaved: boolean; revisionCount?: number } = { versionSaved: false };
       if (activeInvoiceId) {
-        try {
-          await dispatchFullBillKitchenTicket(supabase, {
-            shopId: shopId!,
-            invoiceId: activeInvoiceId,
-            tableId:
-              posMode === "dining" && selectedTable ? selectedTable.id : null,
-            waiterId: posMode === "dining" ? selectedWaiterId || null : null,
-            stationId: stationIdForKot,
-            kitchenHub: hubForKot,
-            amendmentChanges:
-              dbItems.length > 0 && kotChanges.length > 0 ? kotChanges : undefined,
-            revisionNumber: syncMeta.revisionCount,
-            editedBy: userName ?? undefined,
-            fallbackKotLines: kotLinesForKitchen,
-          });
-          kotQueued = true;
-        } catch (kotErr: unknown) {
-          const raw = kotErr instanceof Error ? kotErr.message : String(kotErr);
-          const msg = explainRestaurantKotError(raw, language === "en");
-          toast.error(
-            language === "en"
-              ? `Kitchen queue failed: ${msg}`
-              : `کچن قطار ناکام: ${msg}`
-          );
-        }
+        syncMeta = await syncDraftInvoiceFromCart(activeInvoiceId);
       }
 
       if (!kotPrintOrderNumber && activeInvoiceId) {
@@ -1995,188 +1823,160 @@ export default function RestaurantPOSPage() {
         if (kotPrintOrderNumber) setOrderNumber(kotPrintOrderNumber);
       }
 
-      const kotPrintLines = kotLinesForKitchen;
+      const kotDeltaPrintLines = kotItems as ReturnType<typeof cartItemToKitchenKotLine>[];
+
+      const prepLineKeys = new Set(
+        computeKitchenPrepareActualLines(prevForKot, nextForKot).map((d) =>
+          restaurantBillLineKey({
+            product_id: d.product_id,
+            packing_name: d.packing_name,
+          })
+        )
+      );
+      const kotActualPrintLines = billingCart
+        .filter((c) => prepLineKeys.has(restaurantCartBillLineKey(c)))
+        .map((c) =>
+          cartItemToKitchenKotLine(c, c.quantity, {
+            dealTitleById,
+            category_id: productCategoryById.get(c.productId) ?? null,
+          })
+        );
+
+      const kotAmendmentPrint =
+        kotChanges.length > 0 && (syncMeta.versionSaved || wasResumeBillEdit);
+      const kotPrintLines =
+        kotAmendmentPrint && kotActualPrintLines.length > 0
+          ? kotActualPrintLines
+          : kotDeltaPrintLines.length > 0
+            ? kotDeltaPrintLines
+            : kitchenDelta.map((d) => {
+                const key = restaurantBillLineKey({
+                  product_id: d.product_id,
+                  packing_name: d.packing_name,
+                });
+                const cartHit = billingCart.find(
+                  (c) => restaurantCartBillLineKey(c) === key
+                );
+                if (cartHit) {
+                  return cartItemToKitchenKotLine(cartHit, d.quantity, {
+                    dealTitleById,
+                    category_id: productCategoryById.get(d.product_id) ?? null,
+                  });
+                }
+                return cartItemToKitchenKotLine(
+                  {
+                    productId: d.product_id,
+                    name: d.name,
+                    sizeLabel: d.packing_name,
+                    isDeal: Boolean(
+                      d.packing_name && String(d.packing_name).includes("DEAL_ID:")
+                    ),
+                    dealMeta:
+                      d.packing_name && String(d.packing_name).includes("DEAL_ID:")
+                        ? d.packing_name
+                        : undefined,
+                  },
+                  d.quantity,
+                  {
+                    dealTitleById,
+                    category_id: productCategoryById.get(d.product_id) ?? null,
+                  }
+                );
+              });
 
       const billAmendment =
-        dbItems.length > 0 && kotChanges.length > 0
+        kotChanges.length > 0 && (syncMeta.versionSaved || wasResumeBillEdit)
           ? {
               revisionNumber: syncMeta.revisionCount,
               editedAt: new Date().toISOString(),
               editedBy: userName ?? undefined,
               changes: kotChanges,
               showChangeDetails: billEditPrefs.showChangeDetailsOnKot !== false,
-            }
-          : undefined;
-
-      const shouldPrintKot =
-        kotQueued &&
-        printKitchenReceipt &&
-        (kotPrintLines.length > 0 || (billAmendment?.changes?.length ?? 0) > 0);
-
-      if (kotQueued && printKitchenReceipt && !shouldPrintKot) {
-        toast.message(
-          language === "en"
-            ? "KOT queued — nothing to print on this slip (check cart lines)."
-            : "KOT قطار میں — پرنٹ کے لیے لائن نہیں۔"
-        );
-      }
-
-      const kotGuest = posGuestDetails();
-      const kotPrintPayload = shouldPrintKot
-        ? {
-            orderNumber: kotPrintOrderNumber || undefined,
-            tableName: selectedTable?.name || null,
-            serviceType: posMode,
-            ...kotGuest,
-            items: kotPrintLines.map(
-              ({ name, quantity, sizeLabel, remarks, description }) => ({
+              prepareNow: kotPrintLines.map(({ name, quantity, sizeLabel, remarks }) => ({
                 name,
                 quantity,
                 sizeLabel,
                 remarks,
-                description,
-              })
-            ),
-            settings: receiptSettings,
-            shopDetails: companyRowToShopDetails(companyDetails, shopName),
-            companyRow: companyDetails,
-            billAmendment,
-            lineMeta: kotPrintLines,
-          }
-        : null;
+              })),
+            }
+          : undefined;
 
-      const kotToastSuccess = !kotQueued
-        ? language === "en"
-          ? "Bill saved on desk — kitchen did not get KOT. Tap Send KOT again (same bill)."
-          : "بل محفوظ — کچن KOT نہیں ملا۔ دوبارہ Send KOT دبائیں۔"
-        : syncMeta.versionSaved
-          ? language === "en"
-            ? `KOT queued — edit v${syncMeta.revisionCount ?? 1} saved.`
-            : `KOT قطار میں — v${syncMeta.revisionCount ?? 1}۔`
-          : language === "en"
-            ? "KOT queued to kitchen — cart updated."
-            : "KOT کچن قطار میں — کارٹ اپڈیٹ۔";
+      const shouldPrintKot =
+        printKitchenReceipt &&
+        (kotPrintLines.length > 0 || (billAmendment?.changes?.length ?? 0) > 0);
 
-      if (kotQueued) {
-        const invoiceIdForFollowUp = activeInvoiceId!;
-        const cogsLines = invoiceLinesForCost(
-          mapCartToInvoiceRows(invoiceIdForFollowUp, kotBillingCart).map((it) => ({
-            product_id: it.product_id,
-            quantity: it.quantity,
-            packing_name: it.packing_name,
-            menu_size_id: it.menu_size_id,
-            custom_name: (it as { custom_name?: string | null }).custom_name,
-          }))
-        );
-        const followUpNetTotal = netTotal;
-        const notifySnapshot = {
-          shopId: shopId!,
-          actorUserId: userId,
-          actorName: userName,
-          invoiceId: invoiceIdForFollowUp,
-          orderNumber: kotPrintOrderNumber,
-          serviceType: posMode,
-          tableName: selectedTable?.name || null,
-          itemCount: billingCart.length,
-          totalAmount: netTotal,
-          isAmendment: syncMeta.versionSaved || dbItems.length > 0,
-        };
-
-        if (activeInvoiceId) {
-          applyLocalCartResetAfterKot(activeInvoiceId, baselineForKot);
-        } else {
-          commitCartBaseline(baselineForKot);
-          setCart([]);
-          setCartEpoch((n) => n + 1);
-        }
-        setIsSubmittingKOT(false);
-
-        if (guestTips.length > 0) {
-          toast.message(
-            language === "en" ? "Guest details optional" : "مہمان تفصیل اختیاری",
-            { description: guestTips.join(" ") }
-          );
-        }
-        toast.success(kotToastSuccess);
-
-        runRestaurantBackgroundTask("KOT follow-up", async () => {
-          await applyRestaurantOrderCostAndStock(
-            supabase,
-            invoiceIdForFollowUp,
-            cogsLines,
-            followUpNetTotal
-          );
-          await reconcileCartAfterKotFromServer(invoiceIdForFollowUp);
-          if (shopId) {
-            notifyLeadersAfterSuccess(
-              buildRestaurantOrderKotNotification(notifySnapshot)
-            );
-          }
-          await loadRecentOrders();
-        });
-      } else if (guestTips.length > 0) {
-        toast.message(
-          language === "en" ? "Guest details optional" : "مہمان تفصیل اختیاری",
-          { description: guestTips.join(" ") }
-        );
-      }
-
-      if (!kotQueued) {
-        toast.success(kotToastSuccess);
-      }
-
-      if (kotPrintPayload) {
-        const payload = kotPrintPayload;
-        runRestaurantBackgroundTask(
-          "KOT print",
-          async () => {
-            let printError: string | undefined;
-            await printRestaurantKOTDispatch(
+      // 6. Print KOT Slip (cap wait so POS never hangs if spooler stalls)
+      if (shouldPrintKot) {
+        const printErr =
+          language === "en"
+            ? "Kitchen print failed or timed out — check printer name in Settings."
+            : "کچن پرنٹ نہیں ہوا یا ٹائم آؤٹ — سیٹنگز میں پرنٹر چیک کریں۔";
+        try {
+          await Promise.race([
+            printRestaurantKOTDispatch(
               {
-                orderNumber: payload.orderNumber,
-                tableName: payload.tableName,
-                serviceType: payload.serviceType,
-                customerName: payload.customerName,
-                customerPhone: payload.customerPhone,
-                customerAddress: payload.customerAddress,
-                waiterName: payload.waiterName,
-                riderName: payload.riderName,
-                riderPhone: payload.riderPhone,
-                specialInstructions: payload.specialInstructions,
-                deliveryFee: payload.deliveryFee,
-                additionalCharges: payload.additionalCharges,
-                items: payload.items,
-                settings: payload.settings,
-                shopDetails: payload.shopDetails,
-                companyRow: payload.companyRow,
-                billAmendment: payload.billAmendment,
+                orderNumber: kotPrintOrderNumber || undefined,
+                tableName: selectedTable?.name || null,
+                serviceType: posMode,
+                ...posGuestDetails(),
+                items: kotPrintLines.map(({ name, quantity, sizeLabel, remarks }) => ({
+                  name,
+                  quantity,
+                  sizeLabel,
+                  remarks,
+                })),
+                settings: receiptSettings,
+                shopDetails: companyRowToShopDetails(companyDetails, shopName),
+                companyRow: companyDetails,
+                billAmendment,
               },
               {
                 productIdToCategoryId: productCategoryById,
-                lineMeta: payload.lineMeta,
+                lineMeta: kotPrintLines,
               },
               {
-                onError: (msg) => {
-                  printError = msg;
-                },
+                onError: (msg) =>
+                  toast.error(
+                    language === "en"
+                      ? msg
+                      : `${msg} - Windows میں تھرمل پرنٹر ڈیفالٹ بنائیں`
+                  ),
               }
-            );
-            if (printError) throw new Error(printError);
-          },
-          (msg) =>
-            warnRestaurantBackgroundPrint(
-              language === "en" ? "Kitchen slip did not print" : "کچن پرنٹ نہیں ہوا",
-        language === "en"
-                ? `KOT is queued. ${msg}`
-                : `KOT کچن میں ہے۔ ${msg}`
-            )
-      );
+            ),
+            new Promise<void>((_, reject) => {
+              setTimeout(
+                () => reject(new Error(printErr)),
+                120_000
+              );
+            }),
+          ]);
+        } catch (printEx: unknown) {
+          const msg =
+            printEx instanceof Error ? printEx.message : printErr;
+          toast.error(msg);
+        }
       }
-    } catch (err: any) {
-      const msg = explainRestaurantKotError(String(err?.message || err), language === "en");
-      toast.error(
-        language === "en" ? `Failed to send KOT: ${msg}` : `KOT ناکام: ${msg}`
+
+      if (activeInvoiceId) {
+        await clearCartAfterKot(activeInvoiceId, baselineForKot);
+      } else {
+        commitCartBaseline(baselineForKot);
+        setCart([]);
+        setCartEpoch((n) => n + 1);
+      }
+
+      toast.success(
+        syncMeta.versionSaved
+          ? language === "en"
+            ? `KOT sent - edit version v${syncMeta.revisionCount ?? 1} saved (reprocess).`
+            : `KOT بھیجا - ورژن v${syncMeta.revisionCount ?? 1} خود محفوظ۔`
+          : language === "en"
+            ? "KOT sent to kitchen - cart updated."
+            : "KOT کچن میں - کارٹ اپڈیٹ۔"
       );
+      void loadRecentOrders();
+    } catch (err: any) {
+      toast.error("Failed to send KOT: " + err.message);
     } finally {
       setIsSubmittingKOT(false);
     }
@@ -2185,9 +1985,6 @@ export default function RestaurantPOSPage() {
   const handleConfirmSplit = async () => {
     if (activeClosingBook) {
       toast.error("Cannot split bills in a closed fiscal period!");
-      return;
-    }
-    if (!requireOpenRestaurantShift(registerSessionId, language === "en")) {
       return;
     }
     if (cart.length === 0) return;
@@ -2216,7 +2013,6 @@ export default function RestaurantPOSPage() {
             remarks: `Item split for ${posMode === "dining" ? `Table ${selectedTable?.name}` : "Takeaway"}`,
             account_id: getValidAccountId(selectedAccountId, cashAccounts),
             service_type: posMode,
-            register_session_id: registerSessionId || null,
           })
           .select()
           .single();
@@ -2268,7 +2064,7 @@ export default function RestaurantPOSPage() {
             paid_amount: perShareTotal,
             payment_mode: "cash",
             remarks: `Split Bill Share ${s} of ${splitCount} for ${posMode === "dining" ? `Table ${selectedTable?.name}` : "Takeaway"}`,
-            register_session_id: registerSessionId || null,
+            register_session_id: null,
             account_id: getValidAccountId(selectedAccountId, cashAccounts),
             waiter_id: selectedRiderId ? null : (selectedWaiterId ? selectedWaiterId : null)
           })
@@ -2324,7 +2120,7 @@ export default function RestaurantPOSPage() {
       setCart([]);
       setSelectedTable(null);
       setIsSplitModalOpen(false);
-      loadData({ silent: true });
+      loadData();
     } catch (err: any) {
       toast.error("Split checkout failed: " + err.message);
     } finally {
@@ -2334,19 +2130,10 @@ export default function RestaurantPOSPage() {
 
   const posGuestDetails = () => {
     const party = customers.find((c) => c.id === selectedCustomerId);
-    const guest = resolveRestaurantPosGuest({
-      posMode,
-      customerName,
-      customerPhone,
-      customerAddress,
-      selectedCustomerId,
-      partyName: party?.name,
-      partyPhone: party?.phone,
-    });
     return {
-      customerName: guest.customerName,
-      customerPhone: guest.customerPhone,
-      customerAddress: guest.customerAddress,
+      customerName: customerName.trim() || party?.name || null,
+      customerPhone: customerPhone.trim() || party?.phone || null,
+      customerAddress: customerAddress.trim() || null,
       waiterName: staff.find((s) => s.id === selectedWaiterId)?.name || null,
       riderName: staff.find((s) => s.id === selectedRiderId)?.name || null,
       riderPhone: staffPhone(staff.find((s) => s.id === selectedRiderId)),
@@ -2354,56 +2141,6 @@ export default function RestaurantPOSPage() {
       deliveryFee: posMode === "delivery" ? deliveryFee : 0,
       additionalCharges: additionalCharges + tipAmount,
     };
-  };
-
-  const resolvedGuestForInvoice = () => {
-    const party = customers.find((c) => c.id === selectedCustomerId);
-    return resolveRestaurantPosGuest({
-      posMode,
-      customerName,
-      customerPhone,
-      customerAddress,
-      selectedCustomerId,
-      partyName: party?.name,
-      partyPhone: party?.phone,
-    });
-  };
-
-  const guestDbFieldsForInvoice = () => {
-    const party = customers.find((c) => c.id === selectedCustomerId);
-    return guestMetaForInvoiceDb(posMode, {
-      customerName,
-      customerPhone,
-      customerAddress,
-      selectedCustomerId,
-      partyName: party?.name,
-      partyPhone: party?.phone,
-    });
-  };
-
-  const applyPosModeChange = (mode: "dining" | "takeaway" | "delivery") => {
-    const wasDelivery = posMode === "delivery";
-    if (mode !== "delivery") {
-      setCustomerAddress("");
-      setDeliveryFee(0);
-      setSelectedRiderId("");
-      setShowCustomerDetails(false);
-      if (wasDelivery) {
-        setCustomerName("");
-        setCustomerPhone("");
-      }
-    }
-    if (mode === "dining") {
-      setTakeawayInvoiceId(null);
-    } else if (mode === "takeaway") {
-      setSelectedTable(null);
-      setSelectedWaiterId("");
-    } else {
-      setSelectedTable(null);
-      setSelectedWaiterId("");
-      setShowCustomerDetails(true);
-    }
-    setPosMode(mode);
   };
 
   const resolveActiveBillLines = async (invoiceId: string): Promise<RestaurantReceiptLine[]> => {
@@ -2455,49 +2192,39 @@ export default function RestaurantPOSPage() {
       const items = await resolveActiveBillLines(activeInvoiceId);
       const subtotal = items.reduce((s, i) => s + i.unit_price * i.quantity, 0);
 
-      const guestBillInput = {
-        invoiceId: activeInvoiceId,
-        orderNumber: slipOrderNumber,
-        tableName:
-          selectedTable?.name ||
-          (posMode === "dining" ? "Dine-In" : posMode === "delivery" ? "Delivery" : "Takeaway"),
-        serviceType: posMode,
-        ...posGuestDetails(),
-        items,
-        subtotal,
-        discount: effectiveDiscount,
-        taxRate: taxRate,
-        taxAmount: taxAmount,
-        netTotal,
-        settings: receiptSettings,
-        shopDetails: companyRowToShopDetails(companyDetails, shopName),
-        companyRow: companyDetails,
-      };
+      await printRestaurantGuestBill(
+        {
+          invoiceId: activeInvoiceId,
+          orderNumber: slipOrderNumber,
+          tableName:
+            selectedTable?.name ||
+            (posMode === "dining" ? "Dine-In" : posMode === "delivery" ? "Delivery" : "Takeaway"),
+          serviceType: posMode,
+          ...posGuestDetails(),
+          items,
+          subtotal,
+          discount: effectiveDiscount,
+          taxRate: taxRate,
+          taxAmount: taxAmount,
+          netTotal,
+          settings: receiptSettings,
+          shopDetails: companyRowToShopDetails(companyDetails, shopName),
+          companyRow: companyDetails,
+        },
+        {
+          onError: (msg) =>
+            toast.error(
+              language === "en"
+                ? msg
+                : `${msg} - Windows میں تھرمل پرنٹر ڈیفالٹ بنائیں`
+            ),
+        }
+      );
 
       toast.success(
         language === "en"
-          ? "Guest bill printing in background — settle payment when ready."
-          : "بل بیک گراؤنڈ میں پرنٹ — پھر Settle کریں۔"
-      );
-
-      runRestaurantBackgroundTask(
-        "Guest bill print",
-        async () => {
-          let printError: string | undefined;
-          await printRestaurantGuestBill(guestBillInput, {
-            onError: (msg) => {
-              printError = msg;
-            },
-          });
-          if (printError) throw new Error(printError);
-        },
-        (msg) =>
-          warnRestaurantBackgroundPrint(
-            language === "en" ? "Guest bill did not print" : "مہمان بل پرنٹ نہیں ہوا",
-            language === "en"
-              ? `Bill is marked printed on desk. ${msg}`
-              : `بل ڈیسک پر محفوظ۔ ${msg}`
-          )
+          ? "Guest bill sent to printer - settle payment when ready."
+          : "بل پرنٹ - ادائیگی کے لیے Settle کریں۔"
       );
     } catch (err: any) {
       toast.error(err.message);
@@ -2511,7 +2238,6 @@ export default function RestaurantPOSPage() {
     printReceiptDirect({
       receiptHtml: receiptElement.innerHTML,
       settings: receiptSettings,
-      targetPrinterName: "",
       title: `Guest Receipt #${lastInvoice.invoice?.id?.slice(0, 8).toUpperCase() || "Receipt"}`,
       onSuccess: () => toast.success("Printing guest receipt..."),
       onError: (err) => toast.error("Printing failed: " + (err?.message || "Check printer"))
@@ -2522,10 +2248,6 @@ export default function RestaurantPOSPage() {
     .filter(c => c.name.toLowerCase().includes("ingredient") || c.name.toLowerCase().includes("meat") || c.name.toLowerCase().includes("raw"))
     .map(c => c.id);
 
-  useEffect(() => {
-    setSearchHighlightIndex(0);
-  }, [searchQuery]);
-
   const filteredProducts = products.filter(p => {
     if (p.is_ingredient) return false;
     if (p.show_in_restaurant_pos === false) return false;
@@ -2535,155 +2257,11 @@ export default function RestaurantPOSPage() {
     return matchesSearch && matchesCat;
   });
 
-  const gridColumnCount = () => {
-    if (typeof window === "undefined") return 2;
-    if (window.innerWidth >= 1280) return 4;
-    if (window.innerWidth >= 640) return 3;
-    return 2;
-  };
-
-  const focusMenuProductAt = (idx: number) => {
-    const len = filteredProducts.length;
-    if (!len) return;
-    const clamped = Math.max(0, Math.min(len - 1, idx));
-    setFocusedProductIndex(clamped);
-    const p = filteredProducts[clamped];
-    const sizes = sizesCache[p.id] ?? [];
-    const first = variationOptionsForPos(p, sizes)[0]?.name;
-    setFocusedSizeName(first ?? null);
-    requestAnimationFrame(() => {
-      const el = menuGridRef.current?.querySelector(
-        `[data-product-idx="${clamped}"]`
-      );
-      el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    });
-  };
-
-  const handleMenuGridKeyDown = (e: React.KeyboardEvent) => {
-    const len = filteredProducts.length;
-    if (!len) return;
-    const cols = gridColumnCount();
-    const row = Math.floor(focusedProductIndex / cols);
-    const col = focusedProductIndex % cols;
-
-    const p = filteredProducts[focusedProductIndex];
-    const sizes = sizesCache[p.id] ?? [];
-    const variations = variationOptionsForPos(p, sizes);
-
-    if (
-      e.shiftKey &&
-      variations.length > 1 &&
-      (e.key === "ArrowRight" || e.key === "ArrowLeft")
-    ) {
-      e.preventDefault();
-      const curIdx = Math.max(
-        0,
-        variations.findIndex((v) => v.name === focusedSizeName)
-      );
-      const nextIdx =
-        e.key === "ArrowRight"
-          ? Math.min(variations.length - 1, curIdx + 1)
-          : Math.max(0, curIdx - 1);
-      const name = variations[nextIdx]?.name;
-      if (name) {
-        setFocusedSizeName(name);
-        onMenuSizePick(p, sizes, name);
-      }
-      return;
-    }
-
-    if (e.key === "ArrowRight") {
-      e.preventDefault();
-      focusMenuProductAt(focusedProductIndex + 1);
-      return;
-    }
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      focusMenuProductAt(focusedProductIndex - 1);
-      return;
-    }
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      const next = (row + 1) * cols + col;
-      if (next < len) focusMenuProductAt(next);
-      return;
-    }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      const next = (row - 1) * cols + col;
-      if (next >= 0) focusMenuProductAt(next);
-      return;
-    }
-
-    if (e.key === "Enter") {
-      e.preventDefault();
-      if (sizes.length > 0) {
-        if (!inlineSizeByProduct[p.id]) {
-          toast.message(
-            language === "en"
-              ? "Select size first (click chip or Shift+←→), then Enter for qty."
-              : "پہلے سائز (Shift+←→ یا کلک)، پھر Enter سے مقدار۔"
-          );
-          const hint = focusedSizeName || variations[0]?.name;
-          if (hint) setFocusedSizeName(hint);
-          return;
-        }
-        onMenuSizePick(p, sizes, inlineSizeByProduct[p.id]);
-        return;
-      }
-      void quickAddProduct(p);
-    }
-  };
-
-  useEffect(() => {
-    setFocusedProductIndex(0);
-    setFocusedSizeName(null);
-  }, [searchQuery, selectedCategoryId]);
-
-  useEffect(() => {
-    if (!shopId || loading || leftPosTab === "history") return;
-    const q = searchQuery.trim();
-    const slice = q
-      ? filteredProducts.slice(0, 15)
-      : leftPosTab === "menu"
-        ? filteredProducts.slice(0, 80)
-        : [];
-    const missing = slice.filter((p) => sizesCacheRef.current[p.id] === undefined);
-    if (!missing.length) return;
-    void Promise.all(missing.map((p) => fetchSizesForProduct(p.id)));
-  }, [shopId, leftPosTab, loading, filteredProducts, selectedCategoryId, searchQuery, sizesCache]);
-
-  useEffect(() => {
-    const onKey = (ev: KeyboardEvent) => {
-      if (!ev.altKey) return;
-      const key = ev.key.toLowerCase();
-      if (key === "c" && leftPosTab === "menu") {
-        ev.preventDefault();
-        menuSearchInputRef.current?.blur();
-        setMenuGridFocused(true);
-        focusMenuProductAt(searchQuery.trim() ? 0 : focusedProductIndex);
-        menuGridRef.current?.focus();
-        return;
-      }
-      if (key === "d") {
-        ev.preventDefault();
-        setLeftPosTab("deals");
-        menuSearchInputRef.current?.blur();
-        setDealsGridFocused(true);
-        window.dispatchEvent(new CustomEvent("restaurant-deals-grid-focus"));
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [leftPosTab, focusedProductIndex, filteredProducts.length, searchQuery]);
-
+  const [showCustomerDetails, setShowCustomerDetails] = useState(false);
   const [isSettleModalOpen, setIsSettleModalOpen] = useState(false);
   const [settleOrderData, setSettleOrderData] = useState<SettleOrderData | null>(null);
 
   const openSettleOrderModal = async () => {
-    if (!requireOpenRestaurantShift(registerSessionId, language === "en")) {
-      return;
-    }
     if (billingCart.length === 0) {
       toast.error(
         language === "en" ? "No items on this bill yet." : "بل میں کوئی آئٹم نہیں۔"
@@ -2724,9 +2302,19 @@ export default function RestaurantPOSPage() {
     if (!canSettleOrder(currentOrderStatus)) {
       toast.error(
         language === "en"
-          ? "Flow: Send KOT → kitchen ready → Print guest bill (optional) → Settle payment (stock deducts on Settle only)."
-          : "ترتیب: KOT → کچن تیار → بل پرنٹ (اختیاری) → Settle (اسٹاک صرف Settle پر)۔"
+          ? "Flow: Send KOT → kitchen Start/Ready → Settle when ready (stock deducted when KOT is sent)."
+          : "ترتیب: KOT → کچن → بل پرنٹ → پھر ادائیگی۔"
       );
+      return;
+    }
+
+    if (posMode === "delivery" && !selectedRiderId) {
+      toast.error(
+        language === "en"
+          ? "Assign a rider before taking payment on a delivery order."
+          : "ڈیلیوری ادائیگی سے پہلے رائیڈر منتخب کریں۔"
+      );
+      setShowCustomerDetails(true);
       return;
     }
 
@@ -2791,7 +2379,7 @@ export default function RestaurantPOSPage() {
     setIsSettleModalOpen(true);
   };
 
-  const handleSettled = () => {
+  const handleSettled = async () => {
     toast.success("Payment received & order settled!");
     setCart([]);
     setDbItems([]);
@@ -2804,7 +2392,7 @@ export default function RestaurantPOSPage() {
     setCustomerPhone("");
     setCustomerAddress("");
     setCartEpoch((n) => n + 1);
-    void loadData({ silent: true });
+    await loadData();
   };
 
   const handleManualFreeTable = async () => {
@@ -2822,7 +2410,7 @@ export default function RestaurantPOSPage() {
       setSelectedTable(null);
       setCart([]);
       setDbItems([]);
-      await loadData({ silent: true });
+      await loadData();
     } catch (err: any) {
       toast.error("Failed to free table: " + err.message);
     }
@@ -2847,10 +2435,8 @@ export default function RestaurantPOSPage() {
           customer_name,
           party_id,
           table_id,
-          waiter_id,
-          rider_id,
           parties ( name ),
-          ${EMBED_INVOICE_RESTAURANT_TABLE_NAME},
+          restaurant_tables ( name ),
           invoice_items (
             product_id,
             quantity,
@@ -2924,24 +2510,6 @@ export default function RestaurantPOSPage() {
               profit = roundMoney(Math.max(0, displayTotal - cost));
             }
 
-            const staffLabel = (id?: string | null) =>
-              id ? staff.find((s) => s.id === id)?.name?.trim() || null : null;
-
-            let waiterName = staffLabel(ord.waiter_id);
-            let riderName = staffLabel(ord.rider_id);
-            let tableName =
-              (ord.restaurant_tables as { name?: string } | null)?.name?.trim() || null;
-
-            if (isLive) {
-              if (posMode === "dining") {
-                waiterName = staffLabel(selectedWaiterId) || waiterName;
-                tableName = selectedTable?.name?.trim() || tableName;
-              }
-              if (posMode === "delivery") {
-                riderName = staffLabel(selectedRiderId) || riderName;
-              }
-            }
-
             return {
               ...ord,
               total_amount: displayTotal,
@@ -2950,9 +2518,6 @@ export default function RestaurantPOSPage() {
               profit_amount: Number.isFinite(profit) ? profit : null,
               _liveDraft: isLive && billingCart.length > 0,
               _costEstimated: shouldEstimateCost && Number.isFinite(cost),
-              _waiterName: waiterName,
-              _riderName: riderName,
-              _tableName: tableName,
             };
           })
         );
@@ -2973,10 +2538,6 @@ export default function RestaurantPOSPage() {
     takeawayInvoiceId,
     billingCart,
     netTotal,
-    staff,
-    selectedWaiterId,
-    selectedRiderId,
-    selectedTable?.name,
   ]);
 
   React.useEffect(() => {
@@ -3090,12 +2651,6 @@ export default function RestaurantPOSPage() {
         </div>
       </div>
 
-      <RestaurantDeskModuleTabs
-        language={language === "ur" ? "ur" : "en"}
-        emphasize="pos"
-      />
-
-      <RestaurantShiftGate desk="pos" language={language === "ur" ? "ur" : "en"}>
       {/* POS Sub-content area containing Left Menu and Right Sidebar */}
       <div className="flex-1 flex flex-col md:flex-row overflow-hidden min-h-0 relative">
         {/* Left Menu & Table Grid Area */}
@@ -3119,7 +2674,11 @@ export default function RestaurantPOSPage() {
             {/* View Mode Selectors */}
             <div className="bg-slate-200/80 p-0.5 rounded-xl flex shadow-inner shrink-0">
               <button
-                onClick={() => applyPosModeChange("dining")}
+                onClick={() => {
+                  setPosMode("dining");
+                  setTakeawayInvoiceId(null);
+                  setSelectedRiderId("");
+                }}
                 className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
                   posMode === "dining"
                     ? "bg-white text-blue-700 shadow-sm"
@@ -3129,7 +2688,12 @@ export default function RestaurantPOSPage() {
                 🍽️ Dine-In
               </button>
               <button
-                onClick={() => applyPosModeChange("takeaway")}
+                onClick={() => {
+                  setPosMode("takeaway");
+                  setSelectedTable(null);
+                  setSelectedRiderId("");
+                  setSelectedWaiterId("");
+                }}
                 className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
                   posMode === "takeaway"
                     ? "bg-white text-blue-700 shadow-sm"
@@ -3139,7 +2703,12 @@ export default function RestaurantPOSPage() {
                 🥡 Takeaway
               </button>
               <button
-                onClick={() => applyPosModeChange("delivery")}
+                onClick={() => {
+                  setPosMode("delivery");
+                  setSelectedTable(null);
+                  setSelectedWaiterId("");
+                  setShowCustomerDetails(true);
+                }}
                 className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
                   posMode === "delivery"
                     ? "bg-white text-blue-700 shadow-sm"
@@ -3268,23 +2837,12 @@ export default function RestaurantPOSPage() {
               )}
 
               {/* Menu / Deals Tabs & Search Bar */}
-              <div className="flex flex-col sm:flex-row gap-2.5 mb-3 shrink-0 overflow-visible">
+              <div className="flex flex-col sm:flex-row gap-2.5 mb-3 shrink-0">
                 <div className="flex gap-1 shrink-0 bg-slate-100 p-0.5 rounded-xl w-fit">
                   <button onClick={() => setLeftPosTab("menu")} className={`px-3.5 py-1.5 text-xs font-bold rounded-lg cursor-pointer transition ${leftPosTab === "menu" ? "bg-white shadow text-slate-900" : "text-slate-500 hover:text-slate-800"}`}>
                     🍔 Menu
                   </button>
-                  <button
-                    onClick={() => {
-                      setLeftPosTab("deals");
-                      menuSearchInputRef.current?.blur();
-                      setDealsGridFocused(true);
-                      requestAnimationFrame(() =>
-                        window.dispatchEvent(new CustomEvent("restaurant-deals-grid-focus"))
-                      );
-                    }}
-                    className={`px-3.5 py-1.5 text-xs font-bold rounded-lg cursor-pointer transition ${leftPosTab === "deals" ? "bg-orange-500 text-white shadow" : "text-slate-500 hover:text-slate-800"}`}
-                    title="Alt+D focus deals grid"
-                  >
+                  <button onClick={() => setLeftPosTab("deals")} className={`px-3.5 py-1.5 text-xs font-bold rounded-lg cursor-pointer transition ${leftPosTab === "deals" ? "bg-orange-500 text-white shadow" : "text-slate-500 hover:text-slate-800"}`}>
                     🎯 Deals
                   </button>
                   <button onClick={() => { setLeftPosTab("history"); loadRecentOrders(); }} className={`px-3.5 py-1.5 text-xs font-bold rounded-lg cursor-pointer transition ${leftPosTab === "history" ? "bg-blue-600 text-white shadow" : "text-slate-500 hover:text-slate-800"}`}>
@@ -3293,20 +2851,14 @@ export default function RestaurantPOSPage() {
                 </div>
 
                 {leftPosTab !== "history" && (
-                  <div className="relative flex-1 min-w-0 overflow-visible z-[60]">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 z-10" />
+                  <div className="relative flex-1">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
                     <Input
-                      ref={menuSearchInputRef}
-                      placeholder={
-                        leftPosTab === "deals"
-                          ? "Search deals · Alt+D grid · Enter open"
-                          : "Search · Alt+C menu · Alt+D deals · ↑↓ Enter"
-                      }
+                      placeholder="Search dishes by name or code..."
                       value={searchQuery}
                       onChange={(e) => {
                         const v = e.target.value;
                         setSearchQuery(v);
-                        setSearchQuickAdd(null);
                         const parsed = parseScaleBarcode(v.trim());
                         if (parsed.isScaleBarcode && products.length) {
                           const match = products.find(
@@ -3315,218 +2867,15 @@ export default function RestaurantPOSPage() {
                               p.name.toLowerCase().includes(parsed.productCode)
                           );
                           if (match) {
-                            void (async () => {
-                              const sizeList = await fetchSizesForProduct(match.id);
-                              setProductSizes(sizeList);
-                              setScaleWeightProduct(match);
-                              setSelectedVariation(resolveDefaultVariation(match, sizeList));
+                            setCustomizingProduct(match);
                             setWeightKg(parsed.weightKg || 0.5);
                             setSearchQuery("");
                             toast.message(`Scale: ${parsed.weightKg} kg`);
-                            })();
                           }
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (searchQuickAdd && !searchQuickAdd.loadingSizes) {
-                          const variations = variationOptionsForPos(
-                            searchQuickAdd.product,
-                            searchQuickAdd.sizes
-                          );
-                          const hasSizes = (searchQuickAdd.sizes?.length ?? 0) > 0;
-                          const showSizePicker =
-                            hasSizes && !searchQuickAdd.sizeConfirmed;
-
-                          if (showSizePicker && variations.length > 0) {
-                            if (e.key === "ArrowDown") {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setSearchQuickAdd((s) =>
-                                s
-                                  ? {
-                                      ...s,
-                                      sizeIndex: Math.min(
-                                        variations.length - 1,
-                                        s.sizeIndex + 1
-                                      ),
-                                    }
-                                  : s
-                              );
-                              return;
-                            }
-                            if (e.key === "ArrowUp") {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setSearchQuickAdd((s) =>
-                                s
-                                  ? {
-                                      ...s,
-                                      sizeIndex: Math.max(0, s.sizeIndex - 1),
-                                    }
-                                  : s
-                              );
-                              return;
-                            }
-                            if (e.key === "Enter") {
-                              if (
-                                Date.now() - searchQuickAddOpenedAtRef.current <
-                                320
-                              ) {
-                                return;
-                              }
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setSearchQuickAdd((s) =>
-                                s
-                                  ? {
-                                      ...s,
-                                      step: "qty",
-                                      qtyText: "1",
-                                      sizeConfirmed: true,
-                                    }
-                                  : s
-                              );
-                              return;
-                            }
-                          } else if (searchQuickAdd.sizeConfirmed) {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              finishSearchQuickAdd();
-                              return;
-                            }
-                          }
-                          if (e.key === "Escape") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setSearchQuickAdd(null);
-                            focusMenuSearch();
-                            return;
-                          }
-                          if (
-                            e.key === "ArrowDown" ||
-                            e.key === "ArrowUp" ||
-                            e.key === "Enter"
-                          ) {
-                            return;
-                          }
-                        }
-
-                        const list = filteredProducts.slice(0, 15);
-                        if (!list.length) return;
-                        if (e.key === "ArrowDown") {
-                          e.preventDefault();
-                          setSearchHighlightIndex((i) =>
-                            Math.min(list.length - 1, i + 1)
-                          );
-                        } else if (e.key === "ArrowUp") {
-                          e.preventDefault();
-                          setSearchHighlightIndex((i) => Math.max(0, i - 1));
-                        } else if (e.key === "Enter" && searchQuery.trim()) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          const p = list[searchHighlightIndex] || list[0];
-                          void startSearchQuickAdd(p);
                         }
                       }}
                       className="pl-8 bg-slate-50 border-slate-200 h-9 text-xs font-medium rounded-xl"
                     />
-                    {searchQuery.trim() &&
-                      filteredProducts.length > 0 &&
-                      leftPosTab === "menu" &&
-                      !searchQuickAdd && (
-                      <ul className="absolute left-0 right-0 top-full mt-1 z-[70] bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto text-xs">
-                        {filteredProducts.slice(0, 15).map((p, idx) => {
-                          const cached = sizesCache[p.id];
-                          const variations =
-                            cached !== undefined
-                              ? variationOptionsForPos(p, cached)
-                              : null;
-                          const sizeLine =
-                            cached === undefined
-                              ? language === "en"
-                                ? "Sizes…"
-                                : "سائز…"
-                              : cached.length === 0
-                                ? language === "en"
-                                  ? "Base price"
-                                  : "بیس قیمت"
-                                : variations
-                                    ?.map((v) => v.name)
-                                    .slice(0, 5)
-                                    .join(" · ") +
-                                  (cached.length > 5 ? " …" : "");
-                          return (
-                            <li key={p.id}>
-                              <button
-                                type="button"
-                                className={`w-full text-left px-3 py-2 ${
-                                  idx === searchHighlightIndex
-                                    ? "bg-blue-600 text-white"
-                                    : "hover:bg-slate-50 text-slate-800"
-                                }`}
-                                onMouseDown={(ev) => ev.preventDefault()}
-                                onClick={() => void startSearchQuickAdd(p)}
-                              >
-                                <div className="font-semibold leading-snug">{p.name}</div>
-                                <div
-                                  className={`text-[10px] mt-0.5 font-medium ${
-                                    idx === searchHighlightIndex
-                                      ? "text-blue-100"
-                                      : "text-slate-500"
-                                  }`}
-                                >
-                                  <span className="font-mono">
-                                    Rs {Number(p.sale_price_single).toLocaleString()}
-                                  </span>
-                                  {sizeLine ? (
-                                    <span className="ml-2 opacity-90">· {sizeLine}</span>
-                                  ) : null}
-                                </div>
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                    {searchQuickAdd && (
-                      <RestaurantPosSearchQuickAdd
-                        state={searchQuickAdd}
-                        searchInputRef={menuSearchInputRef}
-                        language={language === "ur" ? "ur" : "en"}
-                        onSizeIndexChange={(index) =>
-                          setSearchQuickAdd((s) => (s ? { ...s, sizeIndex: index } : s))
-                        }
-                        onConfirmSize={() =>
-                          setSearchQuickAdd((s) =>
-                            s
-                              ? { ...s, step: "qty", qtyText: "1", sizeConfirmed: true }
-                              : s
-                          )
-                        }
-                        onPickSizeAtIndex={(index) =>
-                          setSearchQuickAdd((s) =>
-                            s
-                              ? {
-                                  ...s,
-                                  sizeIndex: index,
-                                  step: "qty",
-                                  qtyText: "1",
-                                  sizeConfirmed: true,
-                                }
-                              : s
-                          )
-                        }
-                        onQtyChange={(qtyText) =>
-                          setSearchQuickAdd((s) => (s ? { ...s, qtyText } : s))
-                        }
-                        onQtyEnter={finishSearchQuickAdd}
-                        onCancel={() => {
-                          setSearchQuickAdd(null);
-                          focusMenuSearch();
-                        }}
-                      />
-                    )}
                   </div>
                 )}
               </div>
@@ -3619,34 +2968,8 @@ export default function RestaurantPOSPage() {
                                   </div>
                                 )}
                                 <div className="text-[10px] font-medium text-slate-500">
-                                  {ord.service_type === "dining"
-                                    ? `🍽️ ${language === "en" ? "Dine-in" : "ڈائن ان"}`
-                                    : ord.service_type === "delivery"
-                                      ? `🛵 ${language === "en" ? "Delivery" : "ڈیلیوری"}`
-                                      : `🥡 ${language === "en" ? "Takeaway" : "ٹیک اوے"}`}
+                                  {ord.service_type === "dining" ? `🍽️ Table: ${ord.restaurant_tables?.name || ord.table_id || "Dine-In"}` : ord.service_type === "delivery" ? "🛵 Delivery" : "🥡 Takeaway"}
                                 </div>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[10px] text-slate-600">
-                                {ord.service_type === "dining" && (
-                                  <span className="font-semibold text-slate-700">
-                                    {language === "en" ? "Table:" : "ٹیبل:"}{" "}
-                                    {ord._tableName ||
-                                      (ord.restaurant_tables as { name?: string } | null)?.name ||
-                                      (language === "en" ? "—" : "—")}
-                                  </span>
-                                )}
-                                {ord._waiterName && (
-                                  <span>
-                                    👨‍🍳 {language === "en" ? "Waiter:" : "ویٹر:"}{" "}
-                                    <span className="font-semibold text-slate-800">{ord._waiterName}</span>
-                                  </span>
-                                )}
-                                {ord._riderName && (
-                                  <span>
-                                    🛵 {language === "en" ? "Rider:" : "رائیڈر:"}{" "}
-                                    <span className="font-semibold text-slate-800">{ord._riderName}</span>
-                                  </span>
-                                )}
                               </div>
                               <p className="text-[11px] text-slate-600 truncate max-w-md mt-1">
                                 {itemsSummary || "No items"}
@@ -3677,7 +3000,7 @@ export default function RestaurantPOSPage() {
                                       ? profitAmt
                                       : Number(ord.total_amount || 0) - costAmt
                                     ).toFixed(0)}
-                              </span>
+                                  </span>
                                 </div>
                               ) : (
                                 <div className="text-[9px] text-slate-400">
@@ -3685,6 +3008,22 @@ export default function RestaurantPOSPage() {
                                     ? "COGS - add items or send KOT"
                                     : "آئٹم یا KOT"}
                                 </div>
+                              )}
+                              {!isPaid && ord.id && (
+                                <button
+                                  type="button"
+                                  onClick={() => void loadInvoiceIntoPosForEdit(ord.id)}
+                                  className="mt-1 text-[10px] font-bold text-blue-700 hover:text-blue-900 bg-blue-50 border border-blue-200 hover:bg-blue-100 px-2 py-0.5 rounded cursor-pointer transition flex items-center gap-1"
+                                >
+                                  <Edit size={10} />
+                                  {resumeInvoiceId === ord.id
+                                    ? language === "en"
+                                      ? "Editing Now"
+                                      : "ایڈٹ جاری"
+                                    : language === "en"
+                                      ? "Edit Bill"
+                                      : "بل ایڈٹ"}
+                                </button>
                               )}
                             </div>
                           </div>
@@ -3694,13 +3033,8 @@ export default function RestaurantPOSPage() {
                   )}
                 </div>
               ) : leftPosTab === "deals" ? (
-                <div className="flex-1 overflow-y-auto min-h-0 flex flex-col">
-                  <RestaurantDealsTab
-                    onConfigureDeal={setDealToConfigure}
-                    searchQuery={searchQuery}
-                    gridFocused={dealsGridFocused}
-                    onGridFocusChange={setDealsGridFocused}
-                  />
+                <div className="flex-1 overflow-y-auto">
+                  <RestaurantDealsTab onConfigureDeal={setDealToConfigure} />
                 </div>
               ) : (
                 <>
@@ -3742,45 +3076,17 @@ export default function RestaurantPOSPage() {
                         <p className="text-xs text-slate-400 mt-1">Try another category or clear search filter.</p>
                       </div>
                     ) : (
-                      <div
-                        ref={menuGridRef}
-                        tabIndex={0}
-                        onFocus={() => setMenuGridFocused(true)}
-                        onBlur={() => setMenuGridFocused(false)}
-                        onKeyDown={handleMenuGridKeyDown}
-                        className={cn(
-                          "grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3 rounded-xl outline-none",
-                          menuGridFocused && "ring-2 ring-blue-400/50 ring-offset-2 ring-offset-slate-100"
-                        )}
-                        title={
-                          language === "en"
-                            ? "Alt+C grid · arrows move · Shift+←→ pick size · Enter opens qty (size required first)"
-                            : undefined
-                        }
-                      >
+                      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
                         {filteredProducts.map((p, pIdx) => {
                           const catName = categories.find(c => c.id === p.category_id)?.name || "Dish";
-                          const quickTap = isQuickTapProduct(p);
-                          const cachedSizes = quickTap
-                            ? sizesCache[p.id] ?? []
-                            : sizesCache[p.id];
-                          const sizesLoading = !quickTap && cachedSizes === undefined;
-                          const sizeList = cachedSizes ?? [];
-                          const hasSizedMenu = sizeList.length > 0;
-                          const isFocusedCard = menuGridFocused && focusedProductIndex === pIdx;
-                          const showQty = qtyActiveProductId === p.id;
 
                           return (
                             <motion.div
                               whileHover={{ y: -2 }}
+                              whileTap={{ scale: 0.98 }}
                               key={p.id || `dish-${pIdx}`}
-                              data-product-idx={pIdx}
-                              className={cn(
-                                "bg-white p-3.5 rounded-2xl border transition-all flex flex-col relative group shadow-sm min-h-[7.5rem]",
-                                isFocusedCard
-                                  ? "border-blue-500 ring-2 ring-blue-300"
-                                  : "border-slate-200 hover:border-blue-400 hover:shadow-md"
-                              )}
+                              onClick={() => handleProductClick(p)}
+                              className="bg-white p-3.5 rounded-2xl border border-slate-200 hover:border-blue-400 hover:shadow-md transition-all flex flex-col justify-between h-28 relative cursor-pointer group shadow-sm"
                             >
                               <div>
                                 <div className="flex items-center justify-between gap-1 mb-1">
@@ -3796,58 +3102,14 @@ export default function RestaurantPOSPage() {
                                 </h4>
                               </div>
 
-                              {sizesLoading ? (
-                                <p className="text-[9px] text-slate-400 mt-auto pt-2 border-t border-slate-100 flex items-center gap-1">
-                                  <Loader2 className="animate-spin shrink-0" size={10} />
-                                  {language === "en" ? "Sizes…" : "سائز…"}
-                                </p>
-                              ) : (
-                                <RestaurantPosInlineProductAdd
-                                  product={p}
-                                  sizes={sizeList}
-                                  selectedSizeName={
-                                    showQty
-                                      ? inlineSizeByProduct[p.id] ??
-                                        (hasSizedMenu ? null : "Standard")
-                                      : null
-                                  }
-                                  highlightedSizeName={
-                                    isFocusedCard
-                                      ? focusedSizeName ??
-                                        (hasSizedMenu ? null : "Standard")
-                                      : null
-                                  }
-                                  qtyText={inlineQtyByProduct[p.id] ?? "1"}
-                                  language={language === "ur" ? "ur" : "en"}
-                                  onSelectSize={(sizeName) =>
-                                    onMenuSizePick(p, sizeList, sizeName)
-                                  }
-                                  onQtyChange={(v) =>
-                                    setInlineQtyByProduct((prev) => ({
-                                      ...prev,
-                                      [p.id]: v,
-                                    }))
-                                  }
-                                  onQtyEnter={() => {
-                                    const sizeName = inlineSizeByProduct[p.id];
-                                    if (hasSizedMenu && !sizeName) {
-                                      toast.error(
-                                        language === "en"
-                                          ? "Pick a size before quantity."
-                                          : "پہلے سائز منتخب کریں۔"
-                                      );
-                                      return;
-                                    }
-                                    commitPosMenuLine(
-                                      p,
-                                      sizeList,
-                                      sizeName ||
-                                        resolveDefaultVariation(p, sizeList).name,
-                                      inlineQtyByProduct[p.id] || "1"
-                                    );
-                                  }}
-                                />
-                              )}
+                              <div className="flex justify-between items-center w-full pt-1 border-t border-slate-100">
+                                <div className="text-xs font-black text-blue-700 font-mono">
+                                  Rs {Number(p.sale_price_single).toLocaleString()}
+                                </div>
+                                <div className="bg-blue-50 text-blue-600 group-hover:bg-blue-600 group-hover:text-white p-1 rounded-lg transition-colors flex items-center justify-center">
+                                  <Plus size={13} />
+                                </div>
+                              </div>
                             </motion.div>
                           );
                         })}
@@ -3910,14 +3172,14 @@ export default function RestaurantPOSPage() {
           <div className="px-2.5 py-2 border-b border-slate-200 shrink-0 bg-white min-w-0 max-h-[38%] overflow-y-auto overflow-x-hidden">
             <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1 text-xs">
               <div className="flex items-start gap-1 min-w-0 flex-1 basis-36">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setShowMobileCart(false)}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowMobileCart(false)}
                   className="md:hidden text-slate-600 hover:text-slate-900 p-0.5 h-auto shrink-0"
-              >
+                >
                   <ArrowLeft size={18} />
-              </Button>
+                </Button>
                 <div className="min-w-0 flex-1 text-[11px] leading-snug break-words">
                   {posMode === "dining" && selectedTable && (
                     <div className="font-black text-slate-900">{selectedTable.name}</div>
@@ -3929,13 +3191,13 @@ export default function RestaurantPOSPage() {
                     <div className="font-black text-slate-900">
                       {language === "en" ? "Delivery" : "ڈیلیوری"}
                       <div className="text-slate-400 mx-1">·</div>
-              </div>
+                    </div>
                   )}
                   {posMode === "takeaway" && (
                     <div className="font-black text-slate-900">
                       {language === "en" ? "Takeaway" : "پیک"}
                       <div className="text-slate-400 mx-1">·</div>
-              </div>
+                    </div>
                   )}
                   <div className="font-semibold text-slate-600">
                     {totalCartItemCount > 0
@@ -3943,24 +3205,24 @@ export default function RestaurantPOSPage() {
                       : language === "en"
                         ? "New order - add items"
                         : "نیا آرڈر"}
-            </div>
+                  </div>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {cart.length > 0 && (
+                {cart.length > 0 && (
                   <button
                     type="button"
-                onClick={() => {
+                    onClick={() => {
                       if (confirm("Clear items in this cart (not the kitchen bill)?")) {
-                    setCart([]);
+                        setCart([]);
                         if (!activeOrderInvoiceId && !onBillItemCount) {
-                    setDbItems([]);
-                    setSelectedTable(null);
-                    setTakeawayInvoiceId(null);
-                    setCurrentOrderStatus(null);
-                    setCustomerName("");
-                    setCustomerPhone("");
-                    setCustomerAddress("");
+                          setDbItems([]);
+                          setSelectedTable(null);
+                          setTakeawayInvoiceId(null);
+                          setCurrentOrderStatus(null);
+                          setCustomerName("");
+                          setCustomerPhone("");
+                          setCustomerAddress("");
                         }
                         setCartEpoch((n) => n + 1);
                       }
@@ -3976,7 +3238,7 @@ export default function RestaurantPOSPage() {
                 >
                   {showCustomerDetails ? "Hide" : "Edit"}
                 </button>
-          </div>
+              </div>
             </div>
             {activeOrderInvoiceId && onBillItemCount > 0 && (
               <div className="mt-1.5 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[10px] min-w-0">
@@ -3994,12 +3256,27 @@ export default function RestaurantPOSPage() {
                     · {onBillItemCount} {language === "en" ? "sent to kitchen" : "کچن"}
                   </div>
                 </div>
-                <Link
-                  href="/dashboard/restaurant/active-bills"
-                  className="shrink-0 font-bold text-blue-700 hover:text-blue-900 whitespace-nowrap"
-                >
-                  {language === "en" ? "View bill" : "دیکھیں"}
-                </Link>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {resumeInvoiceId !== activeOrderInvoiceId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeOrderInvoiceId) {
+                          void loadInvoiceIntoPosForEdit(activeOrderInvoiceId);
+                        }
+                      }}
+                      className="shrink-0 font-bold text-amber-700 hover:text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded text-[10px] cursor-pointer"
+                    >
+                      {language === "en" ? "Edit bill" : "بل ایڈٹ"}
+                    </button>
+                  )}
+                  <Link
+                    href="/dashboard/restaurant/active-bills"
+                    className="shrink-0 font-bold text-blue-700 hover:text-blue-900 whitespace-nowrap text-[10px]"
+                  >
+                    {language === "en" ? "View bill" : "دیکھیں"}
+                  </Link>
+                </div>
               </div>
             )}
             <div className="flex items-start justify-between gap-2 text-[11px] pt-1 min-w-0">
@@ -4012,9 +3289,11 @@ export default function RestaurantPOSPage() {
                     · 👨‍🍳 {staff.find(s => s.id === selectedWaiterId)?.name || "Waiter"}
                   </div>
                 )}
-                {posMode === "delivery" && selectedRiderId && (
-                  <div className="text-[10px] break-words text-emerald-700">
-                    · 🛵 {riderLabel(staff.find((s) => s.id === selectedRiderId))}
+                {posMode === "delivery" && (
+                  <div className={`text-[10px] break-words ${selectedRiderId ? "text-emerald-700" : "text-amber-700 font-bold"}`}>
+                    · 🛵 {selectedRiderId
+                      ? riderLabel(staff.find((s) => s.id === selectedRiderId))
+                      : "No rider"}
                   </div>
                 )}
               </div>
@@ -4064,23 +3343,14 @@ export default function RestaurantPOSPage() {
                   {posMode === "delivery" && (
                     <div className="min-w-0">
                       <div className="block text-[9px] font-bold text-slate-500 uppercase mb-0.5">
-                        {language === "en"
-                          ? "Delivery rider (optional — slip & bill only)"
-                          : "ڈیلیوری رائیڈر (اختیاری)"}
+                        Rider (required before pay)
                       </div>
-                      <p className="text-[9px] text-slate-500 mb-0.5 leading-snug">
-                        {language === "en"
-                          ? "Any staff you pick shows on KOT/receipt. Takeaway & dine-in do not use rider."
-                          : "جو سٹاف منتخب کریں سلپ پر آئے گا۔ ٹیک اوے/ڈائن ان پر رائیڈر نہیں۔"}
-                      </p>
                       <select
                         value={selectedRiderId}
                         onChange={(e) => setSelectedRiderId(e.target.value)}
                         className="w-full bg-white border border-slate-200 h-7 rounded-lg px-1.5 text-[11px] focus:outline-none cursor-pointer"
                       >
-                        <option value="">
-                          {language === "en" ? "No rider" : "رائیڈر نہیں"}
-                        </option>
+                        <option value="">Select delivery rider…</option>
                         {filterRiderStaff(staff).map((s) => (
                           <option key={s.id} value={s.id}>
                             {riderLabel(s) || s.name}
@@ -4092,11 +3362,11 @@ export default function RestaurantPOSPage() {
                 </div>
 
                 <div className="grid grid-cols-1 @[20rem]:grid-cols-2 gap-1.5 min-w-0">
-                  <Input placeholder="Guest name (optional)" value={customerName} onChange={(e) => setCustomerName(e.target.value)} className="h-7 text-[11px] min-w-0" />
-                  <Input placeholder="Phone (optional for KOT)" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} className="h-7 text-[11px] min-w-0" />
+                  <Input placeholder="Guest Name" value={customerName} onChange={(e) => setCustomerName(e.target.value)} className="h-7 text-[11px] min-w-0" />
+                  <Input placeholder="Phone Number" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} className="h-7 text-[11px] min-w-0" />
                 </div>
                 {posMode === "delivery" && (
-                  <Input placeholder="Address (optional for KOT)" value={customerAddress} onChange={(e) => setCustomerAddress(e.target.value)} className="h-7 text-[11px]" />
+                  <Input placeholder="Delivery Address" value={customerAddress} onChange={(e) => setCustomerAddress(e.target.value)} className="h-7 text-[11px]" />
                 )}
                 <textarea
                   placeholder="Special instructions for kitchen..."
@@ -4113,6 +3383,41 @@ export default function RestaurantPOSPage() {
             key={`restaurant-cart-${cartEpoch}`}
             className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden px-2 py-2 flex flex-col gap-2 bg-slate-50/70"
           >
+            {resumeInvoiceId && (
+              <div className="mb-1 p-2 rounded-xl bg-amber-50 border border-amber-300 flex items-center justify-between gap-2 shadow-xs shrink-0">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-black text-amber-950">
+                    <Edit size={13} className="text-amber-700 shrink-0" />
+                    <span className="truncate">
+                      {language === "en" ? "Editing Bill" : "ایڈٹ بل"} #{orderNumber || String(resumeInvoiceId || "").slice(0, 8).toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-amber-800 mt-0.5 truncate">
+                    {language === "en" ? "Change dishes & save or send KOT" : "تبدیلی کریں اور محفوظ یا KOT کریں"}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleDirectSaveBillEdit}
+                    disabled={isSubmittingKOT}
+                    className="h-7 px-2.5 text-[11px] font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-lg shadow-none cursor-pointer"
+                  >
+                    {isSubmittingKOT ? <Loader2 className="animate-spin h-3 w-3" /> : (language === "en" ? "Save Bill" : "محفوظ")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleCancelBillEdit}
+                    className="h-7 px-2 text-[11px] font-semibold bg-white border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  >
+                    {language === "en" ? "Cancel" : "منسوخ"}
+                  </Button>
+                </div>
+              </div>
+            )}
             {cart.length === 0 && (
               <div className="rounded-xl border-2 border-dashed border-slate-200 bg-slate-50/80 px-3 py-6 text-center">
                 <div className="mx-auto mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-slate-200 text-slate-500">
@@ -4154,7 +3459,7 @@ export default function RestaurantPOSPage() {
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <div className="text-[10px] font-bold text-slate-400 font-mono">#{idx + 1}</div>
-                    {isNew && (
+                          {isNew && (
                             <div className="text-[8px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 border border-amber-300 px-1 py-0.5 rounded">
                               NEW
                             </div>
@@ -4236,7 +3541,7 @@ export default function RestaurantPOSPage() {
                 <div className="col-span-full min-w-0">
                   <div className="text-[10px] font-semibold text-slate-500">
                     {language === "en" ? `This cart · ${stagingDishCount} dishes` : `کارٹ · ${stagingDishCount}`}
-            </div>
+                  </div>
                   <div className="font-mono font-black text-slate-900 text-sm">Rs 0</div>
                 </div>
               ) : onBillItemCount > 0 && stagingDishCount > 0 ? (
@@ -4316,11 +3621,11 @@ export default function RestaurantPOSPage() {
               <div className="min-w-0 flex flex-col gap-1 justify-center">
                 <div>
                   <div className="text-[10px] font-semibold text-slate-500 block">{language === "en" ? "Discount" : "رعایت"}</div>
-              <input
-                type="number"
-                value={discount || ""}
-                onChange={(e) => setDiscount(Math.max(0, parseFloat(e.target.value) || 0))}
-                placeholder="0"
+                  <input
+                    type="number"
+                    value={discount || ""}
+                    onChange={(e) => setDiscount(Math.max(0, parseFloat(e.target.value) || 0))}
+                    placeholder="0"
                     className="w-full border border-slate-200 h-7 text-right rounded px-1.5 text-sm font-bold font-mono focus:outline-none focus:border-slate-400"
                   />
                 </div>
@@ -4334,20 +3639,20 @@ export default function RestaurantPOSPage() {
                     className="w-full border border-slate-200 h-7 text-right rounded px-1.5 text-sm font-bold font-mono focus:outline-none focus:border-slate-400"
                   />
                 </div>
-            </div>
+              </div>
 
-            {posMode === "delivery" && (
+              {posMode === "delivery" && (
                 <div className="col-span-full flex items-center justify-between gap-2 min-w-0">
                   <div className="text-[10px] font-semibold text-slate-500 shrink-0">{language === "en" ? "Delivery" : "ڈیلیوری"}</div>
-                <input
-                  type="number"
-                  value={deliveryFee || ""}
-                  onChange={(e) => setDeliveryFee(Math.max(0, parseFloat(e.target.value) || 0))}
-                  placeholder="0"
+                  <input
+                    type="number"
+                    value={deliveryFee || ""}
+                    onChange={(e) => setDeliveryFee(Math.max(0, parseFloat(e.target.value) || 0))}
+                    placeholder="0"
                     className="w-full max-w-[8rem] border border-slate-200 h-8 text-right rounded px-1.5 text-sm font-mono"
-                />
-              </div>
-            )}
+                  />
+                </div>
+              )}
 
               <div className="min-w-0">
                 <div className="text-[10px] font-semibold text-slate-600">
@@ -4358,10 +3663,10 @@ export default function RestaurantPOSPage() {
                     : language === "en"
                       ? "Bill total"
                       : "کل بل"}
-              </div>
+                </div>
                 <div className="font-mono font-black text-slate-900 text-base leading-tight">
                   Rs {roundMoney(displayCartSubtotal).toLocaleString()}
-            </div>
+                </div>
               </div>
               <div className="min-w-0">
                 <div className="text-[10px] font-semibold text-blue-800">
@@ -4376,7 +3681,7 @@ export default function RestaurantPOSPage() {
                 <div className="font-mono font-black text-blue-700 text-base leading-tight">
                   Rs {roundMoney(displayNetTotal).toLocaleString()}
                 </div>
-            </div>
+              </div>
 
               {currentOrderStatus && (
                 <p className="col-span-full text-[10px] text-slate-500 text-center py-0.5">
@@ -4397,31 +3702,86 @@ export default function RestaurantPOSPage() {
                 language={language}
                 categoryLabels={simpleKotCategoryLabels}
               />
-
+              <label className="col-span-full flex items-center justify-between gap-2 cursor-pointer text-[11px] font-semibold text-slate-600">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={printKitchenReceipt}
+                    onChange={(e) => setPrintKitchenReceipt(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  Print KOT
+                </div>
+                <Link href="/dashboard/settings" className="text-blue-600 hover:underline truncate">
+                  {language === "en" ? "Printers" : "پرنٹر"}
+                </Link>
+              </label>
             </div>
 
-            <div className="pt-2 min-w-0">
+            <div className="grid grid-cols-1 @[22rem]:grid-cols-2 gap-1.5 pt-2 min-w-0">
               <Button
                 onClick={sendKOT}
                 disabled={isSubmittingKOT || cart.length === 0 || !!activeClosingBook}
-                className="w-full bg-slate-900 hover:bg-black text-white font-bold h-10 text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-none"
+                className="bg-slate-900 hover:bg-black text-white font-bold h-9 text-xs flex items-center justify-center gap-1 cursor-pointer shadow-none"
               >
                 {isSubmittingKOT ? <Loader2 className="animate-spin h-3.5 w-3.5" /> : <ChefHat size={14} />}
-                {language === "en" ? "Send KOT" : "KOT بھیجیں"}
+                Send KOT
               </Button>
+              <Button
+                onClick={printGuestBill}
+                disabled={
+                  billingCart.length === 0 ||
+                  !activeOrderInvoiceId ||
+                  !canPrintGuestBill(currentOrderStatus) ||
+                  !!activeClosingBook
+                }
+                variant="outline"
+                className="font-bold h-9 text-xs border-slate-300 hover:bg-slate-50 flex items-center justify-center gap-1 cursor-pointer shadow-none"
+              >
+                <Printer size={14} />
+                Table slip
+              </Button>
+            </div>
+
+            {/* Payment → thermal receipt (not the unpaid slip above) */}
+            <Button
+              onClick={openSettleOrderModal}
+              disabled={billingCart.length === 0 || !!activeClosingBook || !orderFlowSettleReady}
+              className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-600 text-white font-black min-h-9 h-auto whitespace-normal text-center leading-tight text-xs flex items-center justify-center gap-1.5 cursor-pointer mt-1.5 rounded-lg shadow-none px-2 py-2"
+            >
+              <DollarSign size={16} />
+              {orderFlowSettleReady
+                ? language === "en"
+                  ? `Pay Rs ${netTotal.toLocaleString()} - thermal receipt`
+                  : `ادائیگی Rs ${netTotal.toLocaleString()} - تھرمل رسید`
+                : language === "en"
+                  ? "Pay & thermal receipt (print table slip first)"
+                  : "ادائیگی + تھرمل (پہلے ٹیبل سلپ)"}
+            </Button>
+
+            {/* Split Bill Option */}
+            <div className="flex justify-center pt-0.5">
+              <button
+                type="button"
+                onClick={() => setIsSplitModalOpen(true)}
+                disabled={billingCart.length === 0 || !!activeClosingBook}
+                className="text-[11px] font-bold text-purple-700 hover:text-purple-900 cursor-pointer flex flex-wrap items-center justify-center gap-1 py-1 text-center leading-snug"
+              >
+                <Users size={11} /> Split Bill Between Seats / Items
+              </button>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Weight / scale items only */}
+      {/* Customization Modal */}
       <AnimatePresence>
-        {scaleWeightProduct && (
+        {customizingProduct && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
             <motion.div
               initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
               className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm"
-              onClick={() => setScaleWeightProduct(null)}
+              onClick={() => setCustomizingProduct(null)}
             />
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.95 }}
@@ -4429,10 +3789,10 @@ export default function RestaurantPOSPage() {
             >
               <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
                 <div>
-                  <h3 className="font-bold text-slate-800 text-sm">{scaleWeightProduct.name}</h3>
-                  <p className="text-[10px] text-slate-400">Base Price: Rs {scaleWeightProduct.sale_price_single}</p>
+                  <h3 className="font-bold text-slate-800 text-sm">{customizingProduct.name}</h3>
+                  <p className="text-[10px] text-slate-400">Base Price: Rs {customizingProduct.sale_price_single}</p>
                 </div>
-                <button onClick={() => setScaleWeightProduct(null)} className="text-slate-400 hover:text-slate-600 p-1 hover:bg-slate-100 rounded-full">
+                <button onClick={() => setCustomizingProduct(null)} className="text-slate-400 hover:text-slate-600 p-1 hover:bg-slate-100 rounded-full">
                   <X size={18} />
                 </button>
               </div>
@@ -4448,7 +3808,7 @@ export default function RestaurantPOSPage() {
                   </p>
                 )}
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {variationOptionsForPos(scaleWeightProduct, productSizes).map((v) => (
+                  {variationOptionsForPos(customizingProduct, productSizes).map((v) => (
                     <button
                       key={v.name}
                       type="button"
@@ -4506,9 +3866,9 @@ export default function RestaurantPOSPage() {
               </div>
 
               {/* Bakery weight */}
-              {(scaleWeightProduct.unit?.toLowerCase().includes("kg") ||
-                scaleWeightProduct.name.toLowerCase().includes("cake") ||
-                scaleWeightProduct.name.toLowerCase().includes("sweet")) && (
+              {(customizingProduct.unit?.toLowerCase().includes("kg") ||
+                customizingProduct.name.toLowerCase().includes("cake") ||
+                customizingProduct.name.toLowerCase().includes("sweet")) && (
                 <div className="mb-4">
                   <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Weight (kg)</label>
                   <Input
@@ -4607,33 +3967,33 @@ export default function RestaurantPOSPage() {
               <div className="flex gap-2 border-t border-slate-100 pt-4">
                 <Button
                   variant="outline"
-                  onClick={() => setScaleWeightProduct(null)}
+                  onClick={() => setCustomizingProduct(null)}
                   className="flex-1 border-slate-200 text-slate-700 font-bold"
                 >
                   Cancel
                 </Button>
                 <Button
                   onClick={() => {
-                    if (!scaleWeightProduct) return;
+                    if (!customizingProduct) return;
                     const useWeight =
-                      scaleWeightProduct.unit?.toLowerCase().includes("kg") ||
-                      scaleWeightProduct.name.toLowerCase().includes("cake") ||
-                      scaleWeightProduct.name.toLowerCase().includes("sweet");
+                      customizingProduct.unit?.toLowerCase().includes("kg") ||
+                      customizingProduct.name.toLowerCase().includes("cake") ||
+                      customizingProduct.name.toLowerCase().includes("sweet");
                     const qtyFactor = useWeight ? weightKg : 1;
                     const unitBase =
-                      unitSalePriceForVariation(scaleWeightProduct, productSizes, selectedVariation.name) +
+                      unitSalePriceForVariation(customizingProduct, productSizes, selectedVariation.name) +
                       selectedAddOns.reduce((sum, a) => sum + a.priceAdd, 0);
                     const finalPrice = unitBase * qtyFactor;
                     const fullName =
                       productSizes.length > 0
                         ? buildCustomizedLineName(
-                            scaleWeightProduct.name,
-                      selectedVariation.name,
-                      selectedCrust,
-                      weightKg,
-                      useWeight
+                            customizingProduct.name,
+                            selectedVariation.name,
+                            selectedCrust,
+                            weightKg,
+                            useWeight
                           )
-                        : scaleWeightProduct.name;
+                        : customizingProduct.name;
                     const remarksStr = buildKitchenRemarks(
                       selectedCrust,
                       selectedAddOns,
@@ -4641,14 +4001,14 @@ export default function RestaurantPOSPage() {
                     );
 
                     const varOpt =
-                      variationOptionsForPos(scaleWeightProduct, productSizes).find(
+                      variationOptionsForPos(customizingProduct, productSizes).find(
                         (o) => o.name === selectedVariation.name
-                      ) || variationOptionsForPos(scaleWeightProduct, productSizes)[0];
+                      ) || variationOptionsForPos(customizingProduct, productSizes)[0];
                     const matchedSize =
                       productSizes.find((s) => s.size_name === selectedVariation.name) ||
                       productSizes[0];
 
-                    addCustomizedToCart(scaleWeightProduct, fullName, finalPrice, remarksStr, {
+                    addCustomizedToCart(customizingProduct, fullName, finalPrice, remarksStr, {
                       sizeLabel: productSizes.length > 0 ? selectedVariation.name : undefined,
                       menuSizeId:
                         productSizes.length > 0
@@ -4657,17 +4017,16 @@ export default function RestaurantPOSPage() {
                       crust: selectedCrust,
                       addOns: [...selectedAddOns],
                     });
-                    setScaleWeightProduct(null);
-                    focusMenuSearch();
+                    setCustomizingProduct(null);
                   }}
                   className="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-bold"
                 >
                   Add to Cart • Rs {(
-                    (unitSalePriceForVariation(scaleWeightProduct, productSizes, selectedVariation.name) +
+                    (unitSalePriceForVariation(customizingProduct, productSizes, selectedVariation.name) +
                       selectedAddOns.reduce((sum, a) => sum + a.priceAdd, 0)) *
-                    (scaleWeightProduct.unit?.toLowerCase().includes("kg") ||
-                    scaleWeightProduct.name.toLowerCase().includes("cake") ||
-                    scaleWeightProduct.name.toLowerCase().includes("sweet")
+                    (customizingProduct.unit?.toLowerCase().includes("kg") ||
+                    customizingProduct.name.toLowerCase().includes("cake") ||
+                    customizingProduct.name.toLowerCase().includes("sweet")
                       ? weightKg
                       : 1)
                   ).toLocaleString()}
@@ -4884,7 +4243,6 @@ export default function RestaurantPOSPage() {
       {dealToConfigure && (
         <DealConfigureModal
           deal={dealToConfigure}
-          preloadedMenuSizes={menuSizePriceRows}
           onClose={() => setDealToConfigure(null)}
           onConfirm={(payload) => {
             addDealToCart(payload);
@@ -4892,7 +4250,6 @@ export default function RestaurantPOSPage() {
           }}
         />
       )}
-      </RestaurantShiftGate>
     </div>
   );
 }
