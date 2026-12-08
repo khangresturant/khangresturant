@@ -3,9 +3,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   applyRestaurantOrderCostAndStock,
+  insertInvoiceItemsResilient,
   invoiceLinesForCost,
 } from "@/lib/restaurant-orders";
-import { restoreStockForInvoiceLines } from "@/lib/restaurant-recipe-cost";
 import { restaurantReceiptItemLabels } from "@/lib/restaurant-deal-slots";
 import { restaurantBillLineKey } from "@/lib/restaurant-kot-line-build";
 
@@ -46,7 +46,7 @@ export type RestaurantBillEditPrefs = {
   /** Print amendment KOT to kitchen printer after bill edit (POSRESTURANT-style kitchen notice). */
   autoPrintKotAfterBillEdit: boolean;
   showChangeDetailsOnKot: boolean;
-  /** Send delta lines to kitchen_orders queue when bill is edited. */
+  /** Queue a new full-bill KOT on kitchen_orders after bill is edited (not item deltas). */
   dispatchKitchenTicketOnBillEdit: boolean;
 };
 
@@ -74,6 +74,37 @@ export function loadRestaurantBillEditPrefs(shopId: string | null | undefined): 
 export function saveRestaurantBillEditPrefs(shopId: string, prefs: RestaurantBillEditPrefs): void {
   if (typeof window === "undefined") return;
   localStorage.setItem(`${PREFS_KEY}_${shopId}`, JSON.stringify(prefs));
+}
+
+/** Metadata for reprinting revised guest bill (history / order list). */
+export function resolveRestaurantRevisedBillReprint(
+  historyRaw: unknown,
+  currentNetTotal: number
+): {
+  revisionNumber: number;
+  previousTotal: number;
+  editedAt?: string;
+  editedBy?: string | null;
+  changes?: RestaurantBillChangeLine[];
+} | null {
+  const history = parseRestaurantEditHistory(historyRaw);
+  if (!history.length) return null;
+  const last = history[history.length - 1];
+  const prevSub = last.items.reduce(
+    (s, i) => s + (Number(i.subtotal) || Number(i.quantity) * Number(i.unit_price) || 0),
+    0
+  );
+  const taxRate = Number(last.tax_rate ?? 0);
+  const discount = Number(last.discount ?? 0);
+  const prevTax = prevSub * (taxRate / 100);
+  const previousTotal = Math.max(0, prevSub + prevTax - discount);
+  return {
+    revisionNumber: history.length,
+    previousTotal: Number.isFinite(previousTotal) ? previousTotal : currentNetTotal,
+    editedAt: last.edited_at,
+    editedBy: last.edited_by ?? null,
+    changes: last.changes,
+  };
 }
 
 export function parseRestaurantEditHistory(raw: unknown): RestaurantBillEditHistoryEntry[] {
@@ -192,7 +223,46 @@ export type KitchenDispatchDeltaLine = {
   packing_name?: string | null;
 };
 
-/** Kitchen ticket queue: qty increase / new lines only (delta to cook). */
+/** Plain-text edit summary for top of amendment KOT (thermal + first kitchen line remark). */
+export function formatKitchenAmendmentNote(
+  changes: RestaurantBillChangeLine[],
+  meta?: { revisionNumber?: number; editedBy?: string | null }
+): string {
+  const details = changes
+    .map((c) => {
+      const d = formatBillChangeForKitchenKot(c);
+      if (!d) return null;
+      const tag = kotChangeTypeLabel(c.type, true);
+      return `${tag} ${c.name}: ${d}`;
+    })
+    .filter(Boolean);
+  if (!details.length) return "";
+  const rev =
+    meta?.revisionNumber != null ? ` REV#${meta.revisionNumber}` : "";
+  const who = meta?.editedBy ? ` · ${meta.editedBy}` : "";
+  return `[BILL EDIT${rev}${who}] ${details.join(" | ")}`.slice(0, 900);
+}
+
+/** Full updated bill — every line at current qty (after edit / re-push). */
+export function computeKitchenFullBillLines(
+  next: RestaurantBillHistoryItem[]
+): KitchenDispatchDeltaLine[] {
+  const lines: KitchenDispatchDeltaLine[] = [];
+  for (const n of next) {
+    if (!n.product_id) continue;
+    const qty = Number(n.quantity) || 0;
+    if (qty <= 0) continue;
+    lines.push({
+      product_id: n.product_id,
+      quantity: qty,
+      name: n.product_name,
+      packing_name: n.packing_name,
+    });
+  }
+  return lines;
+}
+
+/** @deprecated Prefer {@link dispatchFullBillKitchenTicket} — kept for legacy call sites. */
 export function computeKitchenDispatchDelta(
   previous: RestaurantBillHistoryItem[],
   next: RestaurantBillHistoryItem[]
@@ -431,6 +501,8 @@ export async function persistRestaurantDraftBillEdit(
     /** POS KOT after bill edit → kitchen queue again */
     nextOrderStatus?: string | null;
     clearBillPrintedAt?: boolean;
+    /** When true, skip COGS refresh (caller runs in background). */
+    skipCogsRefresh?: boolean;
   }
 ): Promise<PersistRestaurantBillEditResult> {
   const {
@@ -442,12 +514,13 @@ export async function persistRestaurantDraftBillEdit(
     editedBy,
     nextOrderStatus: statusOverride,
     clearBillPrintedAt,
+    skipCogsRefresh,
   } = args;
 
   const { data: prevInv, error: loadErr } = await supabase
     .from("invoices")
     .select(
-      "total_amount, tax_amount, discount, tax_rate, status, paid_amount, edit_history, stock_deducted, restaurant_order_status, bill_printed_at"
+      "total_amount, tax_amount, discount, tax_rate, status, paid_amount, edit_history, stock_deducted, restaurant_order_status, bill_printed_at, shop_id"
     )
     .eq("id", invoiceId)
     .single();
@@ -486,20 +559,6 @@ export async function persistRestaurantDraftBillEdit(
   const oldHistory = parseRestaurantEditHistory(prevInv?.edit_history);
   const updatedHistory = [historyEntry, ...oldHistory];
 
-  if (prevInv?.stock_deducted && previousItemRows.length) {
-    await restoreStockForInvoiceLines(
-      supabase,
-      invoiceLinesForCost(
-        previousItemRows.map((it) => ({
-          product_id: it.product_id,
-          quantity: it.quantity,
-          packing_name: it.packing_name,
-          menu_size_id: it.menu_size_id,
-        }))
-      )
-    );
-  }
-
   await supabase.from("invoice_items").delete().eq("invoice_id", invoiceId);
 
   const itemsToInsert = nextItemRows.map((item) => ({
@@ -512,8 +571,10 @@ export async function persistRestaurantDraftBillEdit(
     menu_size_id: item.menu_size_id || null,
   }));
 
-  const { error: insertErr } = await supabase.from("invoice_items").insert(itemsToInsert);
-  if (insertErr) throw insertErr;
+  await insertInvoiceItemsResilient(
+    supabase,
+    itemsToInsert as Record<string, unknown>[]
+  );
 
   const newSubtotal = nextItemRows.reduce(
     (sum, item) => sum + (item.subtotal != null ? item.subtotal : item.unit_price * item.quantity),
@@ -547,21 +608,21 @@ export async function persistRestaurantDraftBillEdit(
 
   if (invErr) throw invErr;
 
-  await applyRestaurantOrderCostAndStock(
-    supabase,
-    invoiceId,
-    invoiceLinesForCost(
-      itemsToInsert.map((it) => ({
-        product_id: it.product_id,
-        quantity: it.quantity,
-        packing_name: it.packing_name,
-        menu_size_id: it.menu_size_id,
-      }))
-    ),
-    newNetTotal,
-    { deductStock: false }
-  );
-
+  if (!skipCogsRefresh) {
+    await applyRestaurantOrderCostAndStock(
+      supabase,
+      invoiceId,
+      invoiceLinesForCost(
+        itemsToInsert.map((it) => ({
+          product_id: it.product_id,
+          quantity: it.quantity,
+          packing_name: it.packing_name,
+          menu_size_id: it.menu_size_id,
+        }))
+      ),
+      newNetTotal
+    );
+  }
   return {
     historyEntry,
     updatedHistory,

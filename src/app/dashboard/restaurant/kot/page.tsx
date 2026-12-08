@@ -1,10 +1,11 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import Link from "next/link";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   ChefHat, Search, Check, Clock, 
-  Loader2, Save, X, PlusCircle, Coffee, MessageSquare, Printer
+  Loader2, Save, X, PlusCircle, Coffee, MessageSquare, Printer, Monitor
 } from "lucide-react";
 import { useShop } from "@/context/ShopContext";
 import { createClient } from "@/lib/supabase/client";
@@ -16,10 +17,18 @@ import {
   KITCHEN_POLL_INTERVAL_MS,
   shouldPollKitchenLive,
   loadKitchenTicketForPrint,
+  loadKitchenDisplayItemsByInvoice,
+  dispatchFullBillKitchenTicket,
+  type KitchenTicketDisplayItem,
 } from "@/lib/restaurant-kitchen";
 import { DEFAULT_RECEIPT_SETTINGS } from "@/components/ReceiptTemplate";
 import { mergePrintSettingsFromRow } from "@/lib/merge-print-settings";
 import { printRestaurantKOTDispatch } from "@/lib/restaurant-receipt-print";
+import { usePanelAccess } from "@/hooks/usePanelAccess";
+import { AccessGate } from "@/components/auth/AccessGate";
+import { assertPanelAccess } from "@/lib/auth/panelGuard";
+
+const KOT_PANEL = "restaurant_kot";
 
 type KOTOrderItem = {
   id: string;
@@ -51,6 +60,7 @@ type DBProduct = {
 export default function KitchenOrdersPage() {
   const { shopId, shopName, shopPhone, shopAddress, shopEmail } = useShop();
   const supabase = createClient();
+  const { canWrite, canEdit, canDelete } = usePanelAccess();
 
   const [orders, setOrders] = useState<KOTOrder[]>([]);
   const [receiptSettings, setReceiptSettings] = useState(DEFAULT_RECEIPT_SETTINGS);
@@ -95,6 +105,7 @@ export default function KitchenOrdersPage() {
           status,
           created_at,
           table_id,
+          invoice_id,
           restaurant_tables ( name ),
           kitchen_order_items (
             id,
@@ -110,13 +121,36 @@ export default function KitchenOrdersPage() {
 
       if (error) throw error;
 
+      const invoiceIds = [
+        ...new Set(
+          (data || [])
+            .map((o: { invoice_id?: string | null }) => o.invoice_id)
+            .filter(Boolean) as string[]
+        ),
+      ];
+      const invoiceLineMap =
+        invoiceIds.length > 0
+          ? await loadKitchenDisplayItemsByInvoice(supabase, invoiceIds)
+          : new Map();
+
       const mapped: KOTOrder[] = (data || []).map((o: any) => {
-        const itemsList: KOTOrderItem[] = (o.kitchen_order_items || []).map((item: any) => ({
-          id: item.id,
-          quantity: Number(item.quantity),
-          remarks: item.remarks || null,
-          product_name: item.products?.name || "Unknown Item"
-        }));
+        const fromInvoice =
+          o.invoice_id && invoiceLineMap.get(o.invoice_id)?.length
+            ? invoiceLineMap.get(o.invoice_id)!
+            : null;
+        const itemsList: KOTOrderItem[] = fromInvoice
+          ? fromInvoice.map((item: KitchenTicketDisplayItem) => ({
+              id: item.id,
+              quantity: item.quantity,
+              remarks: item.remarks || null,
+              product_name: item.product_name,
+            }))
+          : (o.kitchen_order_items || []).map((item: any) => ({
+              id: item.id,
+              quantity: Number(item.quantity),
+              remarks: item.remarks || null,
+              product_name: item.products?.name || "Unknown Item",
+            }));
 
         return {
           id: o.id,
@@ -144,29 +178,54 @@ export default function KitchenOrdersPage() {
         .select("id, name")
         .eq("shop_id", shopId)
         .order("name", { ascending: true });
-      if (!error && data) {
+      if (error) throw error;
+      if (data) {
         setTables(data);
         if (data.length > 0) {
           setFormData(prev => ({ ...prev, table_id: data[0].id }));
         }
       }
-    } catch (e) {}
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : "Unknown error";
+      toast.error("Failed to load tables: " + msg);
+    }
   };
 
   const fetchProducts = async () => {
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from("products")
-        .select("id, name")
+        .select("id, name, is_ingredient")
         .eq("shop_id", shopId)
         .order("name", { ascending: true });
-      if (!error && data) {
-        setProducts(data);
-        if (data.length > 0) {
-          setFormData(prev => ({ ...prev, selectedProductId: data[0].id }));
-        }
+      if (error?.message?.includes("is_ingredient")) {
+        const fb = await supabase
+          .from("products")
+          .select("id, name")
+          .eq("shop_id", shopId)
+          .order("name", { ascending: true });
+        data = (fb.data || []).map((p: { id: string; name: string }) => ({
+          ...p,
+          is_ingredient: false,
+        }));
+        error = fb.error;
       }
-    } catch (e) {}
+      if (!error && data) {
+        const menuItems = data.filter(
+          (p: { is_ingredient?: boolean | null }) =>
+            p.is_ingredient !== true && String(p.is_ingredient) !== "true"
+        );
+        setProducts(menuItems);
+        if (menuItems.length > 0) {
+          setFormData((prev) => ({ ...prev, selectedProductId: menuItems[0].id }));
+        }
+      } else if (error) {
+        throw error;
+      }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : "Unknown error";
+      toast.error("Failed to load menu items: " + msg);
+    }
   };
 
   useEffect(() => {
@@ -181,7 +240,7 @@ export default function KitchenOrdersPage() {
     })();
   }, [shopId, supabase]);
 
-  const reprintKot = async (orderId: string) => {
+  const reprintKot = async (orderId: string, opts?: { quiet?: boolean }) => {
     const payload = await loadKitchenTicketForPrint(supabase, orderId);
     if (!payload) {
       toast.error("Could not load KOT for print.");
@@ -213,7 +272,9 @@ export default function KitchenOrdersPage() {
       { lineMeta: payload.items.map((it) => ({ ...it })) },
       { onError: (msg) => toast.error(msg) }
     );
-    toast.success("KOT reprint sent to thermal printer");
+    if (!opts?.quiet) {
+      toast.success("KOT reprint sent to thermal printer");
+    }
   };
 
   useEffect(() => {
@@ -299,6 +360,7 @@ export default function KitchenOrdersPage() {
   };
 
   const handleSaveKOT = async () => {
+    if (!assertPanelAccess(canWrite(KOT_PANEL), KOT_PANEL, "write")) return;
     if (formData.items.length === 0) {
       toast.error("Please add at least one food item.");
       return;
@@ -316,33 +378,47 @@ export default function KitchenOrdersPage() {
         invoiceId = tableRow?.active_invoice_id || null;
       }
 
-      // 1. Insert KOT
-      const { data: newKot, error: kotErr } = await supabase
-        .from("kitchen_orders")
-        .insert({
-          shop_id: shopId,
-          table_id: formData.table_id || null,
-          invoice_id: invoiceId,
-          status: "cooking"
-        })
-        .select()
-        .single();
+      let kotId: string;
+      if (invoiceId && shopId) {
+        const dispatched = await dispatchFullBillKitchenTicket(supabase, {
+          shopId,
+          invoiceId,
+          tableId: formData.table_id || null,
+          waiterId: null,
+        });
+        kotId = dispatched.kotId;
+      } else {
+        if (!shopId) throw new Error("Shop not loaded");
+        const { data: kotRow, error: kotErr } = await supabase
+          .from("kitchen_orders")
+          .insert({
+            shop_id: shopId,
+            table_id: formData.table_id || null,
+            invoice_id: null,
+            status: "cooking",
+          })
+          .select("id")
+          .single();
+        if (kotErr || !kotRow?.id) throw kotErr || new Error("Failed to create KOT");
+        kotId = kotRow.id;
+        const itemsToInsert = formData.items.map((it) => ({
+          kitchen_order_id: kotId,
+          product_id: it.product_id,
+          quantity: it.quantity,
+          remarks: it.remarks || null,
+        }));
+        const { error: itemsErr } = await supabase
+          .from("kitchen_order_items")
+          .insert(itemsToInsert);
+        if (itemsErr) throw itemsErr;
+      }
 
-      if (kotErr) throw kotErr;
-
-      // 2. Insert items
-      const itemsToInsert = formData.items.map(it => ({
-        kitchen_order_id: newKot.id,
-        product_id: it.product_id,
-        quantity: it.quantity,
-        remarks: it.remarks || null
-      }));
-
-      const { error: itemsErr } = await supabase
-        .from("kitchen_order_items")
-        .insert(itemsToInsert);
-
-      if (itemsErr) throw itemsErr;
+      try {
+        await reprintKot(kotId, { quiet: true });
+      } catch (printErr: unknown) {
+        const msg = printErr instanceof Error ? printErr.message : "KOT print failed";
+        toast.error(`KOT saved but print failed: ${msg}`);
+      }
 
       if (invoiceId) {
         await syncRestaurantOrderStatus(supabase, invoiceId);
@@ -376,6 +452,7 @@ export default function KitchenOrdersPage() {
   };
 
   const markAsReady = async (id: string) => {
+    if (!assertPanelAccess(canEdit(KOT_PANEL), KOT_PANEL, "edit")) return;
     try {
       const { data: kot } = await supabase
         .from("kitchen_orders")
@@ -397,6 +474,7 @@ export default function KitchenOrdersPage() {
   };
 
   const handleDismiss = async (id: string) => {
+    if (!assertPanelAccess(canDelete(KOT_PANEL), KOT_PANEL, "delete")) return;
     try {
       const { data: kot } = await supabase
         .from("kitchen_orders")
@@ -424,7 +502,18 @@ export default function KitchenOrdersPage() {
 
   return (
     <div className="space-y-6 animate-in fade-in duration-500 font-sans">
-      
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+        <p className="text-sm text-slate-600">
+          Manual KOT queue and reprints. For live kitchen workflow use the full display.
+        </p>
+        <Link href="/dashboard/restaurant/kds" className="shrink-0">
+          <Button variant="outline" size="sm" className="bg-white">
+            <Monitor className="mr-2 h-4 w-4" />
+            Open Kitchen Display (KDS)
+          </Button>
+        </Link>
+      </div>
+
       {/* Action Controls */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-3">
         <div className="flex items-center gap-3 flex-wrap">
@@ -437,9 +526,11 @@ export default function KitchenOrdersPage() {
               className="pl-9 w-[250px] bg-white border-slate-200"
             />
           </div>
-          <Button onClick={() => setIsModalOpen(true)} className="bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-200">
-            <PlusCircle className="mr-2 h-4 w-4" /> Place KOT
-          </Button>
+          <AccessGate panel={KOT_PANEL} level="write">
+            <Button onClick={() => setIsModalOpen(true)} className="bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-200">
+              <PlusCircle className="mr-2 h-4 w-4" /> Place KOT
+            </Button>
+          </AccessGate>
         </div>
       </div>
 
@@ -511,19 +602,23 @@ export default function KitchenOrdersPage() {
                     <Printer size={14} className="mr-1" /> Reprint KOT
                   </Button>
                   {order.status === "cooking" ? (
-                    <Button 
-                      onClick={() => markAsReady(order.id)}
-                      className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs h-10 shadow-sm shadow-blue-200"
-                    >
-                      <Check size={14} className="mr-1.5" /> Mark Ready
-                    </Button>
+                    <AccessGate panel={KOT_PANEL} level="edit">
+                      <Button 
+                        onClick={() => markAsReady(order.id)}
+                        className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs h-10 shadow-sm shadow-blue-200"
+                      >
+                        <Check size={14} className="mr-1.5" /> Mark Ready
+                      </Button>
+                    </AccessGate>
                   ) : (
-                    <Button 
-                      onClick={() => handleDismiss(order.id)}
-                      className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-10 shadow-sm shadow-emerald-200"
-                    >
-                      <Check size={14} className="mr-1.5" /> Dispatch / Serve
-                    </Button>
+                    <AccessGate panel={KOT_PANEL} level="delete">
+                      <Button 
+                        onClick={() => handleDismiss(order.id)}
+                        className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-10 shadow-sm shadow-emerald-200"
+                      >
+                        <Check size={14} className="mr-1.5" /> Dispatch / Serve
+                      </Button>
+                    </AccessGate>
                   )}
                 </div>
               </motion.div>

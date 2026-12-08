@@ -1,8 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   buildDealReceiptIncludes,
+  dealMetaStringFromInvoiceLine,
   restaurantReceiptItemLabels,
 } from "@/lib/restaurant-deal-slots";
+import { isSupabaseMissingColumnError } from "@/lib/restaurant-ops";
 import type { RestaurantKOTLine } from "@/lib/restaurant-receipt-print";
 
 export function restaurantBillLineKey(parts: {
@@ -25,7 +27,37 @@ export function restaurantCartBillLineKey(c: {
 export type KitchenKotLineOpts = {
   dealTitleById?: Record<string, string>;
   category_id?: string | null;
+  /** Menu product note / description (products.description). */
+  productDescription?: string | null;
 };
+
+/** Kitchen DB stores one remarks column — keep deal/item text for KDS. */
+export function encodeKitchenLineRemarksForStorage(
+  line: Pick<RestaurantKOTLine, "description" | "remarks">
+): string | null {
+  const desc = (line.description || "").trim();
+  const note = (line.remarks || "").trim();
+  if (desc && note) return `${desc}\nNote: ${note}`;
+  return desc || note || null;
+}
+
+/** Reverse {@link encodeKitchenLineRemarksForStorage} for KDS / kitchen_order_items reprint. */
+export function decodeKitchenLineRemarksFromStorage(remarks?: string | null): {
+  description: string | null;
+  remarks: string | null;
+} {
+  const raw = (remarks || "").trim();
+  if (!raw) return { description: null, remarks: null };
+  const marker = "\nNote: ";
+  const idx = raw.indexOf(marker);
+  if (idx >= 0) {
+    return {
+      description: raw.slice(0, idx).trim() || null,
+      remarks: raw.slice(idx + marker.length).trim() || null,
+    };
+  }
+  return { description: raw, remarks: null };
+}
 
 /** Same item name / size / notes as POS cart + guest bill. */
 export function cartItemToKitchenKotLine(
@@ -46,15 +78,16 @@ export function cartItemToKitchenKotLine(
     null,
     opts?.dealTitleById
   );
-  const kitchenNote = item.isDeal
-    ? item.remarks?.trim() || labels.detail || ""
-    : item.remarks?.trim() || "";
+  const dealBreakdown =
+    item.isDeal ? item.remarks?.trim() || labels.detail || "" : "";
+  const waiterNote = item.isDeal ? "" : item.remarks?.trim() || "";
   return {
     product_id: item.productId,
     category_id: opts?.category_id ?? null,
     name: item.isDeal ? labels.title : item.name,
     quantity: printQuantity,
-    remarks: kitchenNote,
+    description: dealBreakdown || null,
+    remarks: waiterNote || null,
     sizeLabel: item.isDeal ? null : item.sizeLabel || null,
   };
 }
@@ -71,10 +104,10 @@ export function invoiceDbItemToKitchenKotLine(
   opts?: KitchenKotLineOpts
 ): RestaurantKOTLine & { product_id: string; category_id?: string | null } {
   const baseName = row.products?.name || "Item";
-  const dealMeta =
-    typeof row.packing_name === "string" && row.packing_name.includes("DEAL_ID:")
-      ? row.packing_name
-      : undefined;
+  const dealMeta = dealMetaStringFromInvoiceLine(
+    row.packing_name,
+    row.custom_name
+  );
   if (dealMeta) {
     const labels = restaurantReceiptItemLabels(
       baseName,
@@ -138,15 +171,17 @@ export function invoiceItemsToKitchenKotLines(
   });
 }
 
+/**
+ * Canonical full-bill KOT lines (every dispatch / reprint / KDS hydrate must use this).
+ * Never send partial deltas to kitchen for invoice-linked tickets.
+ */
 export async function fetchInvoiceKitchenKotLines(
   supabase: SupabaseClient,
   invoiceId: string,
   opts?: KitchenKotLineOpts
 ): Promise<(RestaurantKOTLine & { product_id: string; category_id?: string | null })[]> {
-  const { data: rows, error } = await supabase
-    .from("invoice_items")
-    .select(
-      `
+  const selectAttempts = [
+    `
       product_id,
       quantity,
       unit_price,
@@ -154,17 +189,80 @@ export async function fetchInvoiceKitchenKotLines(
       custom_name,
       menu_size_id,
       products ( name, category_id )
+    `,
     `
-    )
-    .eq("invoice_id", invoiceId);
-  if (error || !rows?.length) return [];
+      product_id,
+      quantity,
+      unit_price,
+      packing_name,
+      products ( name, category_id )
+    `,
+    `
+      product_id,
+      quantity,
+      unit_price,
+      products ( name )
+    `,
+  ];
+
+  let rows: Record<string, unknown>[] | null = null;
+  let lastError: { message: string } | null = null;
+  for (const sel of selectAttempts) {
+    const { data, error } = await supabase
+      .from("invoice_items")
+      .select(sel)
+      .eq("invoice_id", invoiceId);
+    if (!error && data?.length) {
+      rows = data as Record<string, unknown>[];
+      break;
+    }
+    if (error) {
+      lastError = error;
+      const retry = selectAttempts.indexOf(sel) < selectAttempts.length - 1;
+      if (
+        retry &&
+        (isSupabaseMissingColumnError(error.message, "menu_size_id") ||
+          isSupabaseMissingColumnError(error.message, "custom_name") ||
+          error.message.toLowerCase().includes("category_id"))
+      ) {
+        continue;
+      }
+      if (!retry) break;
+    } else if (!data?.length) {
+      return [];
+    }
+  }
+  if (!rows?.length) {
+    if (lastError) {
+      throw new Error(lastError.message);
+    }
+    return [];
+  }
   const productCategoryById = new Map<string, string>();
-  for (const row of rows) {
+  const normalized: InvoiceItemKitchenRow[] = rows.map((row: Record<string, unknown>) => {
+    const rel = row.products as
+      | { name: string; category_id?: string | null }
+      | { name: string; category_id?: string | null }[]
+      | null
+      | undefined;
+    const products =
+      rel == null ? null : Array.isArray(rel) ? rel[0] ?? null : rel;
+    return {
+      product_id: row.product_id,
+      quantity: row.quantity,
+      unit_price: row.unit_price,
+      packing_name: row.packing_name,
+      custom_name: row.custom_name,
+      menu_size_id: row.menu_size_id,
+      products,
+    };
+  });
+  for (const row of normalized) {
     const pid = row.product_id;
-    const cid = (row.products as { category_id?: string } | null)?.category_id;
+    const cid = row.products?.category_id;
     if (pid && cid) productCategoryById.set(pid, cid);
   }
-  return invoiceItemsToKitchenKotLines(rows as InvoiceItemKitchenRow[], {
+  return invoiceItemsToKitchenKotLines(normalized, {
     ...opts,
     productCategoryById,
   });
