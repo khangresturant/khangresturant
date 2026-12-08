@@ -1,0 +1,139 @@
+# Flame 9 — Postgres + PostgREST + Auth + Kong + Next.js (always Postgres, never SQLite in prod)
+# Usage: cp docker/env.example docker/.env && docker compose -f docker/docker-compose.yml up -d --build
+# Data persists in named volume flame9_pgdata — do NOT run compose down -v on production.
+
+name: flame9
+
+services:
+  db:
+    image: supabase/postgres:15.8.1.060
+    restart: unless-stopped
+    # No host port — VPS already uses 5432; containers talk on flame9_default network.
+    expose:
+      - "5432"
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      JWT_EXP: ${JWT_EXPIRY:-3600}
+    volumes:
+      - flame9_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.migrate
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DIRECT_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+  rest:
+    image: postgrest/postgrest:v12.2.3
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      # Self-hosted Flame 9: postgres superuser (authenticator is reserved in supabase/postgres image).
+      PGRST_DB_URI: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+      PGRST_DB_SCHEMAS: public,storage,graphql_public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+
+  auth:
+    image: supabase/gotrue:v2.199.0
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: ${API_EXTERNAL_URL:-http://localhost:8000}
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres?search_path=auth
+      GOTRUE_SITE_URL: ${SITE_URL:-http://localhost:5678}
+      GOTRUE_URI_ALLOW_LIST: ${ADDITIONAL_REDIRECT_URLS:-}
+      GOTRUE_DISABLE_SIGNUP: ${DISABLE_SIGNUP:-false}
+      GOTRUE_JWT_SECRET: ${JWT_SECRET}
+      GOTRUE_JWT_EXP: ${JWT_EXPIRY:-3600}
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "true"
+
+  kong:
+    image: kong:2.8.1
+    restart: unless-stopped
+    depends_on:
+      - rest
+      - auth
+    ports:
+      - "${KONG_HTTP_PORT:-8100}:8000"
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /home/kong/kong.yml
+      KONG_DNS_ORDER: LAST,A,CNAME
+      # Re-resolve auth/rest after a container restart. A cached dead IP drops every panel.
+      KONG_DNS_NOT_FOUND_TTL: "1"
+      KONG_DNS_ERROR_TTL: "1"
+      KONG_DNS_STALE_TTL: "1"
+      KONG_PLUGINS: request-transformer,cors,key-auth,acl,basic-auth
+      KONG_NGINX_PROXY_PROXY_BUFFER_SIZE: 160k
+      KONG_NGINX_PROXY_PROXY_BUFFERS: 64 160k
+    volumes:
+      - ./kong.yml:/home/kong/kong.yml:ro
+
+  app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:-http://localhost:8000}
+        NEXT_PUBLIC_SUPABASE_ANON_KEY: ${ANON_KEY}
+        NEXT_PUBLIC_USE_LOCAL_SQLITE: ${NEXT_PUBLIC_USE_LOCAL_SQLITE:-false}
+        NEXT_PUBLIC_USE_MOCK: ${NEXT_PUBLIC_USE_MOCK:-false}
+        SUPABASE_UPSTREAM_URL: http://kong:8000
+        NEXT_PUBLIC_PUBLIC_MENU_SHOP_ID: ${NEXT_PUBLIC_PUBLIC_MENU_SHOP_ID:-${PUBLIC_MENU_SHOP_ID:-}}
+  # Run as root so Next can read all of /app/public (avoids EACCES on brands/images in some builds).
+    user: "0:0"
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      kong:
+        condition: service_started
+    ports:
+      - "${APP_PORT:-5678}:3000"
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      NEXT_PUBLIC_USE_LOCAL_SQLITE: "false"
+      NEXT_PUBLIC_USE_MOCK: "false"
+      NEXT_PUBLIC_BRAND: flame9
+      NEXT_PUBLIC_PERMANENT_LICENSE: "true"
+      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:-http://localhost:8000}
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: ${ANON_KEY:?set ANON_KEY}
+      NEXT_PUBLIC_PUBLIC_MENU_SHOP_ID: ${NEXT_PUBLIC_PUBLIC_MENU_SHOP_ID:-${PUBLIC_MENU_SHOP_ID:-}}
+      SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY:?set SERVICE_ROLE_KEY}
+      PUBLIC_MENU_SHOP_ID: ${PUBLIC_MENU_SHOP_ID:-}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres}
+      DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:-${DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres}}
+      SUPABASE_DB_URL: ${SUPABASE_DB_URL:-${DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres}}
+      SUPABASE_INTERNAL_URL: http://kong:8000
+      SUPABASE_UPSTREAM_URL: http://kong:8000
+      JWT_SECRET: ${JWT_SECRET}
+
+volumes:
+  flame9_pgdata:

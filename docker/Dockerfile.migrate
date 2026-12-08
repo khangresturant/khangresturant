@@ -1,0 +1,13 @@
+# DB migrations only — needs pg, not better-sqlite3 (no native build).
+FROM node:20-bookworm-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends postgresql-client ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY scripts/docker-migrate-all.mjs scripts/apply-supabase-migrations.mjs scripts/apply_restaurant_migrations.js ./scripts/
+COPY deploy_restaurant_schema.js ./
+COPY supabase/migrations ./supabase/migrations
+COPY cloud_schema.sql ./
+RUN npm init -y >/dev/null 2>&1 \
+  && npm install pg@8.22.0 --no-audit --no-fund --omit=dev
+CMD ["node", "scripts/docker-migrate-all.mjs"]

@@ -68,6 +68,10 @@ run_migration.js
 
 # electron packaging output
 /dist-electron/
+/runtime/
+
+# deploy bundles (local only)
+.deploy/
 
 # temporary upstream clone (ahmad17676/khang)
 _khang_src/

@@ -1,0 +1,11 @@
+node_modules
+.next
+dist-electron
+.git
+.env
+.env.local
+.env.*.local
+data
+*.sqlite
+agent-tools
+.cursor
