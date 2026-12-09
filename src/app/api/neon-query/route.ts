@@ -4,6 +4,72 @@ import crypto from "crypto";
 
 export const runtime = "nodejs";
 
+type NeonFilter = { column: string; op: string; value: unknown };
+
+function appendWhereFilter(
+  whereParts: string[],
+  params: unknown[],
+  pIdx: { n: number },
+  f: NeonFilter,
+  uuidCols: Set<string>,
+  uuidRegex: RegExp
+): void {
+  if (!f?.column || !/^[a-zA-Z0-9_]+$/.test(f.column)) return;
+  const col = `"${f.column}"`;
+  const op = f.op;
+  const val = f.value;
+
+  if (uuidCols.has(f.column) && typeof val === "string" && !uuidRegex.test(val)) {
+    if (op === "eq") {
+      whereParts.push("1 = 0");
+      return;
+    }
+  }
+
+  if (op === "eq") {
+    whereParts.push(`${col} = $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "neq") {
+    whereParts.push(`${col} != $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "gt") {
+    whereParts.push(`${col} > $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "gte") {
+    whereParts.push(`${col} >= $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "lt") {
+    whereParts.push(`${col} < $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "lte") {
+    whereParts.push(`${col} <= $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "in") {
+    whereParts.push(`${col} = ANY($${pIdx.n++})`);
+    params.push(val);
+  } else if (op === "ilike") {
+    whereParts.push(`${col} ILIKE $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "like") {
+    whereParts.push(`${col} LIKE $${pIdx.n++}`);
+    params.push(val);
+  } else if (op === "is") {
+    if (val === null) {
+      whereParts.push(`${col} IS NULL`);
+    } else {
+      whereParts.push(`${col} = $${pIdx.n++}`);
+      params.push(val);
+    }
+  } else if (op === "not_is") {
+    if (val === null) {
+      whereParts.push(`${col} IS NOT NULL`);
+    } else {
+      whereParts.push(`${col} != $${pIdx.n++}`);
+      params.push(val);
+    }
+  }
+}
+
 function getConnectionString(): string | null {
   return (
     process.env.DATABASE_URL ||
@@ -145,7 +211,17 @@ export async function POST(request: NextRequest) {
     // =========================================================================
     // 2. TABLE DATA OPERATIONS (public schema)
     // =========================================================================
-    const { table, schema = "public", payload, filters = [], order, limit, offset, onConflict } = body;
+    const {
+      table,
+      schema = "public",
+      payload,
+      filters = [],
+      orGroups = [],
+      order,
+      limit,
+      offset,
+      onConflict,
+    } = body;
 
     if (!table || !/^[a-zA-Z0-9_]+$/.test(table)) {
       return NextResponse.json({ data: null, error: { message: `Invalid table name: ${table}` } }, { status: 400 });
@@ -158,61 +234,24 @@ export async function POST(request: NextRequest) {
 
     // Build WHERE clause
     const whereParts: string[] = [];
-    const params: any[] = [];
-    let pIdx = 1;
+    const params: unknown[] = [];
+    const pIdx = { n: 1 };
 
     const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const UUID_COLS = new Set(["id", "owner_id", "shop_id", "user_id", "created_by", "updated_by", "customer_id", "supplier_id"]);
 
     for (const f of filters) {
-      if (!f || !f.column || !/^[a-zA-Z0-9_]+$/.test(f.column)) continue;
-      const col = `"${f.column}"`;
-      const op = f.op;
-      const val = f.value;
+      appendWhereFilter(whereParts, params, pIdx, f, UUID_COLS, UUID_REGEX);
+    }
 
-      // Handle non-UUID values queried against UUID columns safely (prevents 22P02 syntax error)
-      if (UUID_COLS.has(f.column) && typeof val === "string" && !UUID_REGEX.test(val)) {
-        if (op === "eq") {
-          whereParts.push("1 = 0");
-          continue;
-        }
+    for (const group of orGroups as NeonFilter[][]) {
+      if (!Array.isArray(group) || group.length === 0) continue;
+      const orParts: string[] = [];
+      for (const f of group) {
+        appendWhereFilter(orParts, params, pIdx, f, UUID_COLS, UUID_REGEX);
       }
-
-      if (op === "eq") {
-        whereParts.push(`${col} = $${pIdx++}`);
-        params.push(val);
-      } else if (op === "neq") {
-        whereParts.push(`${col} != $${pIdx++}`);
-        params.push(val);
-      } else if (op === "gt") {
-        whereParts.push(`${col} > $${pIdx++}`);
-        params.push(val);
-      } else if (op === "gte") {
-        whereParts.push(`${col} >= $${pIdx++}`);
-        params.push(val);
-      } else if (op === "lt") {
-        whereParts.push(`${col} < $${pIdx++}`);
-        params.push(val);
-      } else if (op === "lte") {
-        whereParts.push(`${col} <= $${pIdx++}`);
-        params.push(val);
-      } else if (op === "in") {
-        whereParts.push(`${col} = ANY($${pIdx++})`);
-        params.push(val);
-      } else if (op === "is") {
-        if (val === null) {
-          whereParts.push(`${col} IS NULL`);
-        } else {
-          whereParts.push(`${col} = $${pIdx++}`);
-          params.push(val);
-        }
-      } else if (op === "not_is") {
-        if (val === null) {
-          whereParts.push(`${col} IS NOT NULL`);
-        } else {
-          whereParts.push(`${col} != $${pIdx++}`);
-          params.push(val);
-        }
+      if (orParts.length > 0) {
+        whereParts.push(`(${orParts.join(" OR ")})`);
       }
     }
 

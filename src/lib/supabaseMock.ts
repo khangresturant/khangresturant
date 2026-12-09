@@ -12,6 +12,30 @@ import {
 const MOCK_SESSION_KEY = "mock_auth_session";
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** PostgREST-style filter token, e.g. is_ingredient.eq.false or name.ilike.%foo% */
+function parsePostgrestFilterToken(token: string): {
+  column: string;
+  op: string;
+  value: unknown;
+} | null {
+  const trimmed = token.trim();
+  const first = trimmed.indexOf(".");
+  const second = trimmed.indexOf(".", first + 1);
+  if (first <= 0 || second <= first) return null;
+  const column = trimmed.slice(0, first);
+  const op = trimmed.slice(first + 1, second);
+  let raw = trimmed.slice(second + 1);
+  if (!/^[a-zA-Z0-9_]+$/.test(column)) return null;
+
+  let value: unknown = raw;
+  if (op === "is" && raw === "null") value = null;
+  else if (raw === "true") value = true;
+  else if (raw === "false") value = false;
+  else if (raw.startsWith('"') && raw.endsWith('"')) value = raw.slice(1, -1);
+
+  return { column, op, value };
+}
+
 function getValidSessionUser(): { id: string; email: string } | null {
   if (typeof window === "undefined") return null;
   try {
@@ -33,6 +57,7 @@ function getValidSessionUser(): { id: string; email: string } | null {
 class MockQueryBuilder {
   tableName: string;
   rawFilters: { column: string; op: string; value: any }[] = [];
+  orGroups: { column: string; op: string; value: any }[][] = [];
   isSingle = false;
   isMaybeSingle = false;
   isInsert = false;
@@ -96,6 +121,28 @@ class MockQueryBuilder {
 
   in(column: string, values: any[]) {
     this.rawFilters.push({ column, op: "in", value: values });
+    return this;
+  }
+
+  /** Supabase PostgREST OR filter, e.g. or("a.eq.1,b.is.null") */
+  or(expression: string) {
+    const group = expression
+      .split(",")
+      .map((t) => parsePostgrestFilterToken(t))
+      .filter((f): f is { column: string; op: string; value: unknown } => f !== null);
+    if (group.length) {
+      this.orGroups.push(group as { column: string; op: string; value: any }[]);
+    }
+    return this;
+  }
+
+  ilike(column: string, pattern: string) {
+    this.rawFilters.push({ column, op: "ilike", value: pattern });
+    return this;
+  }
+
+  like(column: string, pattern: string) {
+    this.rawFilters.push({ column, op: "like", value: pattern });
     return this;
   }
 
@@ -183,8 +230,14 @@ class MockQueryBuilder {
           payload: this.payload,
           onConflict: this.upsertConflict,
           filters: this.rawFilters,
+          orGroups: this.orGroups,
           order: this.sortField ? { column: this.sortField, ascending: this.sortAscending } : null,
-          limit: this.limitCount,
+          limit:
+            this.limitCount ??
+            (this.rangeFrom != null && this.rangeTo != null
+              ? this.rangeTo - this.rangeFrom + 1
+              : undefined),
+          offset: this.rangeFrom != null ? this.rangeFrom : undefined,
           single: this.isSingle,
           maybeSingle: this.isMaybeSingle,
           countOnly: this.headCount,
