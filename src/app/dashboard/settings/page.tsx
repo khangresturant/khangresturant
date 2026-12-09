@@ -42,6 +42,7 @@ import {
 import { POPULAR_TIMEZONES, getCurrentTimezonePreview } from "@/lib/timezone";
 import { fetchWindowsPrinterNames } from "@/lib/windows-printers";
 import { isLocalSqliteEnabled } from "@/lib/config";
+import { mergePrintSettingsFromRow } from "@/lib/merge-print-settings";
 
 export default function SettingsPage() {
   const { shopId, userId, userName, shopName, userRole, refreshShopData } = useShop();
@@ -49,6 +50,7 @@ export default function SettingsPage() {
   const supabase = createClient();
 
   const [loading, setLoading] = useState(true);
+  const [settingsHydrated, setSettingsHydrated] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState<"profile" | "receipt" | "appearance">("profile");
   const [geminiKeys, setGeminiKeys] = useState("");
@@ -132,6 +134,7 @@ export default function SettingsPage() {
 
   const fetchSettings = async () => {
     setLoading(true);
+    setSettingsHydrated(false);
     try {
       // Fetch shop details for industry type, negative stock, phone, address and has_emi settings
       const { data: shopRow, error: shopRowError } = await supabase
@@ -209,9 +212,11 @@ export default function SettingsPage() {
         setHasLoyaltyVal(shopRow.has_loyalty !== false);
         setHasGiftCardsVal(shopRow.has_gift_cards !== false);
         setHasEcommerceVal(!!shopRow.has_ecommerce);
-        if (shopRow.store_slug) setStoreSlugVal(shopRow.store_slug);
-        if (shopRow.store_tagline) setStoreTaglineVal(shopRow.store_tagline);
-        
+        setStoreSlugVal(shopRow.store_slug || "");
+        setStoreTaglineVal(shopRow.store_tagline || "");
+        setDeliveryChargesVal(
+          Number(shopRow.delivery_charges ?? shopRow.delivery_fee ?? 0) || 0
+        );
       }
 
       // 2. Fetch print settings including new receipt_design_settings JSONB field
@@ -306,7 +311,10 @@ export default function SettingsPage() {
         setFbrSalesTaxRateVal(18);
         setShowFbrQrCodeVal(true);
       }
+
+      setSettingsHydrated(true);
     } catch (err: unknown) {
+      setSettingsHydrated(false);
       const msg = err instanceof Error ? err.message : String(err);
       console.warn("[settings] fetchSettings:", msg);
       const onDesktop =
@@ -399,7 +407,165 @@ export default function SettingsPage() {
     void refreshWindowsPrinters();
   }, [loading, industryTypeVal, refreshWindowsPrinters]);
 
+  const assertSettingsReady = (): boolean => {
+    if (!shopId) {
+      toast.error("No shop selected.");
+      return false;
+    }
+    if (loading || !settingsHydrated) {
+      toast.error("Settings are still loading — wait a moment, then try again.");
+      return false;
+    }
+    return true;
+  };
+
+  /** Merge DB print_settings with live form state so partial saves never wipe other keys. */
+  const loadReceiptDesignFromDatabase = async (): Promise<ReceiptSettings> => {
+    if (!shopId) return { ...receiptSettings };
+    const { data, error } = await supabase
+      .from("print_settings")
+      .select("id, receipt_page_size, receipt_font, receipt_font_size, receipt_design_settings")
+      .eq("shop_id", shopId)
+      .maybeSingle();
+    if (error) throw error;
+    if (data?.id) setPrintSettingsId(data.id);
+    return mergePrintSettingsFromRow(data as Record<string, unknown>);
+  };
+
+  const withFormTogglesOnReceipt = (
+    base: ReceiptSettings,
+    overrides: Partial<ReceiptSettings> = {}
+  ): ReceiptSettings => {
+    const printerSlots = resolveRestaurantPrinterSlots(
+      { ...base, ...overrides, ...receiptSettings },
+      {
+        kitchen_printer_name: shopDetails.kitchen_printer_name,
+        customer_printer_name: shopDetails.customer_printer_name,
+      }
+    );
+    return {
+      ...base,
+      ...receiptSettings,
+      ...overrides,
+      restaurantPrinterSlots: printerSlots,
+      kitchenPrinterName:
+        printerSlots[0]?.name?.trim() || shopDetails.kitchen_printer_name?.trim() || "",
+      customerPrinterName:
+        printerSlots[1]?.name?.trim() || shopDetails.customer_printer_name?.trim() || "",
+      enableFBR: enableFbrVal,
+      showCostPriceOnPos: showCostPriceOnPosVal,
+      fbrPosId: fbrPosIdVal,
+      fbrNtnStrn: fbrNtnVal,
+      fbrAuthToken: fbrTokenVal,
+      fbrEnvironment: fbrEnvironmentVal,
+      fbrSalesTaxRate: fbrSalesTaxRateVal,
+      showFbrQrCode: showFbrQrCodeVal,
+      activeLanguages: activeLangs,
+      billingLanguage: billingLang,
+      selectedCurrency: selectedCurrencyVal,
+      timezone: selectedTimezoneVal,
+    };
+  };
+
+  const persistPrintSettingsToDb = async (design: ReceiptSettings) => {
+    if (!shopId) return;
+    const dbPayload = {
+      shop_id: shopId,
+      receipt_page_size: design.pageSize,
+      receipt_font: design.fontFamily,
+      receipt_font_size: Number(design.fontSize),
+      receipt_design_settings: design,
+    };
+
+    if (printSettingsId) {
+      const { error } = await supabase
+        .from("print_settings")
+        .update(dbPayload)
+        .eq("id", printSettingsId);
+      if (error) throw error;
+    } else {
+      const { data, error } = await supabase
+        .from("print_settings")
+        .insert(dbPayload)
+        .select("id")
+        .single();
+      if (error) throw error;
+      if (data?.id) setPrintSettingsId(data.id);
+    }
+
+    await supabase
+      .from("shops")
+      .update({ receipt_design_settings: design })
+      .eq("id", shopId);
+  };
+
+  /** Logo + receipt header only — does not touch industry/tax/FBR shop profile toggles. */
+  const handleSaveReceiptHeader = async () => {
+    if (!assertSettingsReady()) return;
+    setIsSubmitting(true);
+    try {
+      const dbFromDb = await loadReceiptDesignFromDatabase();
+      const mergedDesign = withFormTogglesOnReceipt(dbFromDb, {
+        logoUrl: receiptSettings.logoUrl,
+        showLogo: receiptSettings.showLogo,
+        headerTagline: receiptSettings.headerTagline,
+        showHeaderTagline: receiptSettings.showHeaderTagline,
+      });
+      setReceiptSettings(mergedDesign);
+
+      const companyPayload = {
+        shop_id: shopId,
+        name: shopDetails.name,
+        address: shopDetails.address || null,
+        phone: shopDetails.phone || null,
+        email: shopDetails.email || null,
+        website: shopDetails.website || null,
+      };
+
+      if (shopDetails.id) {
+        const { error } = await supabase
+          .from("company_details")
+          .update(companyPayload)
+          .eq("id", shopDetails.id);
+        if (error) throw error;
+      } else {
+        const { data, error } = await supabase
+          .from("company_details")
+          .insert(companyPayload)
+          .select()
+          .single();
+        if (error) throw error;
+        setShopDetails((prev) => ({ ...prev, id: data.id }));
+      }
+
+      await supabase
+        .from("shops")
+        .update({
+          name: shopDetails.name,
+          phone: shopDetails.phone || null,
+          address: shopDetails.address || null,
+        })
+        .eq("id", shopId);
+
+      await persistPrintSettingsToDb(mergedDesign);
+
+      logAudit(shopId!, userId, "RECEIPT_HEADER_UPDATED", "company_details", shopDetails.id || "header", {
+        phone: shopDetails.phone,
+        email: shopDetails.email,
+      });
+
+      toast.success("Receipt header saved.");
+      await refreshShopData?.();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error("Error saving receipt header: " + msg);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleSaveShopDetails = async () => {
+    if (!assertSettingsReady()) return;
     setIsSubmitting(true);
     try {
       // 1. Update shops table for name, industry type, allow_negative_stock, and has_emi
@@ -479,42 +645,14 @@ export default function SettingsPage() {
           .eq("id", shopId);
       }
 
-      // 3. Save receipt design settings with FBR parameters
-      const updatedReceiptSettings: ReceiptSettings = {
-        ...receiptSettings,
-        restaurantPrinterSlots: printerSlots,
-        kitchenPrinterName:
-          kitchenFromSlots || shopDetails.kitchen_printer_name?.trim() || "",
-        customerPrinterName:
-          customerFromSlots || shopDetails.customer_printer_name?.trim() || "",
-        enableFBR: enableFbrVal,
-        showCostPriceOnPos: showCostPriceOnPosVal,
-        fbrPosId: fbrPosIdVal,
-        fbrNtnStrn: fbrNtnVal,
-        fbrAuthToken: fbrTokenVal,
-        fbrEnvironment: fbrEnvironmentVal,
-        fbrSalesTaxRate: fbrSalesTaxRateVal,
-        showFbrQrCode: showFbrQrCodeVal
-      };
+      const dbFromDb = await loadReceiptDesignFromDatabase();
+      const updatedReceiptSettings = withFormTogglesOnReceipt(dbFromDb);
       setReceiptSettings(updatedReceiptSettings);
       if (typeof window !== "undefined" && shopId) {
         localStorage.setItem(`theaccounts_show_cost_price_on_pos_${shopId}`, String(showCostPriceOnPosVal));
       }
 
-      if (printSettingsId) {
-        await supabase
-          .from("print_settings")
-          .update({
-            receipt_design_settings: updatedReceiptSettings
-          })
-          .eq("id", printSettingsId);
-      }
-      await supabase
-        .from("shops")
-        .update({
-          receipt_design_settings: updatedReceiptSettings
-        })
-        .eq("id", shopId);
+      await persistPrintSettingsToDb(updatedReceiptSettings);
 
       logAudit(
         shopId!,
@@ -565,35 +703,13 @@ export default function SettingsPage() {
   };
 
   const handleSaveReceiptSettings = async () => {
+    if (!assertSettingsReady()) return;
     setIsSubmitting(true);
     try {
-      const dbPayload = {
-        shop_id: shopId,
-        receipt_page_size: receiptSettings.pageSize,
-        receipt_font: receiptSettings.fontFamily,
-        receipt_font_size: Number(receiptSettings.fontSize),
-        receipt_design_settings: receiptSettings // Save the whole JSON object
-      };
-
-      if (printSettingsId) {
-        // Update print_settings
-        const { error } = await supabase
-          .from("print_settings")
-          .update(dbPayload)
-          .eq("id", printSettingsId);
-
-        if (error) throw error;
-      } else {
-        // Insert print_settings
-        const { data, error } = await supabase
-          .from("print_settings")
-          .insert(dbPayload)
-          .select()
-          .single();
-
-        if (error) throw error;
-        setPrintSettingsId(data.id);
-      }
+      const dbFromDb = await loadReceiptDesignFromDatabase();
+      const mergedDesign = withFormTogglesOnReceipt(dbFromDb);
+      setReceiptSettings(mergedDesign);
+      await persistPrintSettingsToDb(mergedDesign);
 
       logAudit(
         shopId!,
@@ -602,7 +718,7 @@ export default function SettingsPage() {
         "company_details",
         shopDetails.id || "settings",
         {
-          receipt_settings: receiptSettings
+          receipt_settings: mergedDesign
         }
       );
 
@@ -623,39 +739,19 @@ export default function SettingsPage() {
   };
 
   const handleSaveLanguageSettings = async () => {
+    if (!assertSettingsReady()) return;
     setIsSubmitting(true);
     const toastId = toast.loading("Saving language settings...");
     try {
-      const updatedDesignSettings = {
-        ...receiptSettings,
+      const dbFromDb = await loadReceiptDesignFromDatabase();
+      const updatedDesignSettings = withFormTogglesOnReceipt(dbFromDb, {
         activeLanguages: activeLangs,
         billingLanguage: billingLang,
         selectedCurrency: selectedCurrencyVal,
-        timezone: selectedTimezoneVal
-      };
+        timezone: selectedTimezoneVal,
+      });
 
-      const dbPayload = {
-        shop_id: shopId,
-        receipt_page_size: receiptSettings.pageSize,
-        receipt_font: receiptSettings.fontFamily,
-        receipt_font_size: Number(receiptSettings.fontSize),
-        receipt_design_settings: updatedDesignSettings
-      };
-
-      if (printSettingsId) {
-        await supabase
-          .from("print_settings")
-          .update(dbPayload)
-          .eq("id", printSettingsId);
-      } else {
-        const { data, error } = await supabase
-          .from("print_settings")
-          .insert(dbPayload)
-          .select()
-          .single();
-        if (error) throw error;
-        if (data) setPrintSettingsId(data.id);
-      }
+      await persistPrintSettingsToDb(updatedDesignSettings);
 
       setReceiptSettings(updatedDesignSettings);
       
@@ -855,7 +951,7 @@ export default function SettingsPage() {
                   <Input placeholder="e.g. Fresh food, fast service" value={receiptSettings.headerTagline} onChange={(e) => setReceiptSettings((prev) => ({ ...prev, headerTagline: e.target.value, showHeaderTagline: true }))} className="rounded-xl" />
                 </div>
               </div>
-              <Button onClick={handleSaveShopDetails} disabled={isSubmitting} className="bg-blue-600 hover:bg-blue-700 text-white font-bold h-11 rounded-xl">
+              <Button onClick={handleSaveReceiptHeader} disabled={isSubmitting || loading || !settingsHydrated} className="bg-blue-600 hover:bg-blue-700 text-white font-bold h-11 rounded-xl">
                 <Save size={16} className="mr-2" /> Save header
               </Button>
             </div>
@@ -1797,7 +1893,7 @@ export default function SettingsPage() {
                 </div>
                 <Button 
                   onClick={handleSaveShopDetails} 
-                  disabled={isSubmitting} 
+                  disabled={isSubmitting || loading || !settingsHydrated} 
                   className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold h-11 rounded-xl shadow-md shadow-blue-200 mt-2"
                 >
                   <Save size={16} className="mr-2" /> {t("save")}
@@ -2436,7 +2532,7 @@ export default function SettingsPage() {
               {/* Save Button for Receipt Customizer */}
               <Button 
                 onClick={handleSaveReceiptSettings} 
-                disabled={isSubmitting} 
+                disabled={isSubmitting || loading || !settingsHydrated} 
                 className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold h-12 rounded-xl shadow-lg shadow-blue-500/15"
               >
                 <Save size={18} className="mr-2" /> Save Designer Configurations
